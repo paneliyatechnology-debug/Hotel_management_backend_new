@@ -95,6 +95,42 @@ const deleteRoom = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/v1/rooms/prices
+ */
+const getRoomPrices = async (req, res, next) => {
+  try {
+    const data = await roomService.getRoomPrices(req.query, req.user);
+    return success(res, 'Room prices retrieved successfully.', data, HTTP_STATUS.OK);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * PUT /api/v1/rooms/:id/prices
+ */
+const updateRoomPrices = async (req, res, next) => {
+  try {
+    const data = await roomService.updateRoomPrices(req.params.id, req.body, req.user);
+    return success(res, 'Room prices updated successfully.', data, HTTP_STATUS.OK);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * DELETE /api/v1/rooms/:id/prices
+ */
+const resetRoomPrices = async (req, res, next) => {
+  try {
+    const data = await roomService.resetRoomPrices(req.params.id, req.body, req.user);
+    return success(res, 'Room prices reset successfully.', data, HTTP_STATUS.OK);
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   createRoom,
   getRooms,
@@ -102,4 +138,7 @@ module.exports = {
   updateRoom,
   updateRoomStatus,
   deleteRoom,
+  getRoomPrices,
+  updateRoomPrices,
+  resetRoomPrices,
 };

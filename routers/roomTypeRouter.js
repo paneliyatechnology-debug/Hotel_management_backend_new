@@ -1,11 +1,5 @@
 /**
- * Room Type (Category) Router.
- * Mounts endpoints for Room Categories:
- * 1. GET /api/v1/room-types – List categories (HOTEL_ADMIN or RECEPTIONIST).
- * 2. GET /api/v1/room-types/:id – Get one category (HOTEL_ADMIN or RECEPTIONIST).
- * 3. POST /api/v1/room-types – Create a category (HOTEL_ADMIN).
- * 4. PUT /api/v1/room-types/:id – Update a category (HOTEL_ADMIN).
- * 5. DELETE /api/v1/room-types/:id – Delete a category (HOTEL_ADMIN).
+ * Room Type (Category) Router — permission-gated (rooms.*).
  */
 const express = require('express');
 const roomTypeController = require('../controllers/roomTypeController');
@@ -15,76 +9,80 @@ const {
   createRoomTypeValidator,
   updateRoomTypeValidator,
   deleteRoomTypeValidator,
+  getRoomTypePricesQueryValidator,
+  updateRoomTypePricesValidator,
+  resetRoomTypePricesValidator,
 } = require('../middleware/roomTypeValidator');
 const { validate } = require('../middleware/validation');
 const { uploadRoomImages } = require('../middleware/upload');
-const { authenticateUser, requireRole } = require('../middleware/auth');
-const { ROLE_CODES } = require('../constants');
+const { authenticateUser, requireHotelStaff, authorizePermission } = require('../middleware/auth');
 
 const router = express.Router();
 
-const hotelStaff = requireRole(ROLE_CODES.HOTEL_ADMIN, ROLE_CODES.RECEPTIONIST);
-const hotelAdminOnly = requireRole(ROLE_CODES.HOTEL_ADMIN);
-
 router.use(authenticateUser);
+router.use(requireHotelStaff());
 
-/**
- * GET /api/v1/room-types
- * Get all active room categories
- */
 router.get(
   '/',
-  hotelStaff,
+  authorizePermission('rooms.view'),
   getRoomTypesQueryValidator,
   validate,
   roomTypeController.getAllRoomTypes
 );
 
-/**
- * GET /api/v1/room-types/:id
- * Get a single room category by ID
- */
+router.get(
+  '/:id/prices',
+  authorizePermission('rooms.view'),
+  getRoomTypePricesQueryValidator,
+  validate,
+  roomTypeController.getRoomTypePrices
+);
+
+router.put(
+  '/:id/prices',
+  authorizePermission('rooms.update'),
+  updateRoomTypePricesValidator,
+  validate,
+  roomTypeController.updateRoomTypePrices
+);
+
+router.delete(
+  '/:id/prices',
+  authorizePermission('rooms.update'),
+  resetRoomTypePricesValidator,
+  validate,
+  roomTypeController.resetRoomTypePrices
+);
+
 router.get(
   '/:id',
-  hotelStaff,
+  authorizePermission('rooms.view'),
   getRoomTypeByIdValidator,
   validate,
   roomTypeController.getRoomTypeById
 );
 
-/**
- * POST /api/v1/room-types
- * Create a category
- */
 router.post(
   '/',
-  hotelAdminOnly,
+  authorizePermission('rooms.create'),
   uploadRoomImages,
   createRoomTypeValidator,
   validate,
   roomTypeController.createRoomType
 );
 
-/**
- * PUT /api/v1/room-types/:id
- * Update an existing category
- */
 router.put(
   '/:id',
-  hotelAdminOnly,
+  authorizePermission('rooms.update'),
   uploadRoomImages,
   updateRoomTypeValidator,
   validate,
   roomTypeController.updateRoomType
 );
 
-/**
- * DELETE /api/v1/room-types/:id
- * Soft-delete a category when no physical rooms use it
- */
 router.delete(
   '/:id',
-  hotelAdminOnly,
+  authorizePermission('rooms.delete'),
   deleteRoomTypeValidator,
   validate,
   roomTypeController.deleteRoomType

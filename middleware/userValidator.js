@@ -6,12 +6,13 @@ const { body, param, query } = require('express-validator');
 const { ROLE_CODES } = require('../constants');
 
 const VALID_ROLES = Object.values(ROLE_CODES);
-const STAFF_LIST_ROLES = [
-  ROLE_CODES.RECEPTIONIST,
-  ROLE_CODES.MANAGER,
-  ROLE_CODES.HOUSEKEEPING,
-  ROLE_CODES.ACCOUNTANT,
-];
+
+/** System role codes or hotel custom codes like CUSTOM_NIGHT_AUDITOR */
+const isAssignableRoleCode = (value) => {
+  const code = String(value || '').toUpperCase();
+  if (VALID_ROLES.includes(code)) return true;
+  return /^[A-Z][A-Z0-9_]{1,63}$/.test(code);
+};
 
 /**
  * Validation schema for POST /api/v1/users
@@ -45,8 +46,12 @@ const createUserValidator = [
     .notEmpty()
     .withMessage('User role is required.')
     .toUpperCase()
-    .isIn(VALID_ROLES)
-    .withMessage(`Role must be one of: ${VALID_ROLES.join(', ')}.`),
+    .custom((value) => {
+      if (!isAssignableRoleCode(value)) {
+        throw new Error('Role must be a valid system or custom role code.');
+      }
+      return true;
+    }),
 
   body('hotel_id')
     .optional({ nullable: true, checkFalsy: false })
@@ -98,8 +103,13 @@ const updateUserValidator = [
   body('role')
     .optional()
     .toUpperCase()
-    .isIn(VALID_ROLES)
-    .withMessage(`Role must be one of: ${VALID_ROLES.join(', ')}.`),
+    .custom((value) => {
+      if (value === undefined || value === null || value === '') return true;
+      if (!isAssignableRoleCode(value)) {
+        throw new Error('Role must be a valid system or custom role code.');
+      }
+      return true;
+    }),
 
   body('hotel_id')
     .optional({ nullable: true, checkFalsy: false })
@@ -166,8 +176,16 @@ const getUsersQueryValidator = [
   query('role')
     .optional()
     .toUpperCase()
-    .isIn(STAFF_LIST_ROLES)
-    .withMessage(`Role filter must be one of: ${STAFF_LIST_ROLES.join(', ')}.`),
+    .custom((value) => {
+      if (!value) return true;
+      if (value === ROLE_CODES.SUPER_ADMIN || value === ROLE_CODES.HOTEL_ADMIN) {
+        throw new Error('Role filter cannot be SUPER_ADMIN or HOTEL_ADMIN.');
+      }
+      if (!isAssignableRoleCode(value)) {
+        throw new Error('Role filter must be a valid system or custom role code.');
+      }
+      return true;
+    }),
 
   query('is_active')
     .optional()

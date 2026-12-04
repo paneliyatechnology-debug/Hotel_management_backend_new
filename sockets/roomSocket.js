@@ -10,18 +10,25 @@ const roomTypeModel = require('../models/roomTypeModel');
 const { getLiveDashboard, defaultDashboardDateRange } = require('../services/dashboardService');
 const { DATE_RANGES } = require('../utils/dateRange');
 const { ROLE_CODES } = require('../constants');
+const { SOCKET_EVENTS } = require('../constants/socketEvents');
+const {
+  bindSocketServer,
+  clearSocketServer,
+  publishHotelEvent,
+  publishUserEvent,
+  hotelChannel,
+  userChannel,
+  getIo,
+} = require('./publisher');
 
-const ROOM_STATUS_EVENT = 'room:status';
-const ROOM_STATUS_BREAKDOWN_EVENT = 'room:status_breakdown';
-const ROOM_CATEGORY_COUNTS_EVENT = 'room:category_counts';
-const BOOKING_UPDATED_EVENT = 'booking:updated';
-const DASHBOARD_UPDATED_EVENT = 'dashboard:updated';
-const DASHBOARD_SUBSCRIBE_EVENT = 'dashboard:subscribe';
+const ROOM_STATUS_EVENT = SOCKET_EVENTS.ROOM_STATUS;
+const ROOM_STATUS_BREAKDOWN_EVENT = SOCKET_EVENTS.ROOM_STATUS_BREAKDOWN;
+const ROOM_CATEGORY_COUNTS_EVENT = SOCKET_EVENTS.ROOM_CATEGORY_COUNTS;
+const BOOKING_UPDATED_EVENT = SOCKET_EVENTS.BOOKING_UPDATED;
+const DASHBOARD_UPDATED_EVENT = SOCKET_EVENTS.DASHBOARD_UPDATED;
+const DASHBOARD_SUBSCRIBE_EVENT = SOCKET_EVENTS.DASHBOARD_SUBSCRIBE;
 
-let io = null;
 const dashboardRefreshTimers = new Map();
-
-const hotelChannel = (hotelId) => `hotel:${Number(hotelId)}`;
 
 /**
  * Access token from the Socket.IO auth payload, Authorization header, or accessToken cookie.
@@ -113,7 +120,7 @@ const authorizeSocket = async (socket, next) => {
  * @param {{ isOriginAllowed: (origin?: string) => boolean }} options
  */
 const attachRoomSocket = (httpServer, { isOriginAllowed }) => {
-  io = new Server(httpServer, {
+  const server = new Server(httpServer, {
     cors: {
       origin: (origin, callback) => {
         if (isOriginAllowed(origin)) return callback(null, true);
@@ -123,11 +130,15 @@ const attachRoomSocket = (httpServer, { isOriginAllowed }) => {
     },
   });
 
-  io.use(authorizeSocket);
+  bindSocketServer(server, { scheduleHotelDashboard });
 
-  io.on('connection', (socket) => {
+  server.use(authorizeSocket);
+
+  server.on('connection', (socket) => {
     const hotelId = socket.data.user.hotel_id;
+    const userId = socket.data.user.id;
     socket.join(hotelChannel(hotelId));
+    if (userId) socket.join(userChannel(userId));
     socket.data.dashboardDateRange = defaultDashboardDateRange(socket.data.user.role);
 
     socket.on(DASHBOARD_SUBSCRIBE_EVENT, (payload) => {
@@ -143,7 +154,7 @@ const attachRoomSocket = (httpServer, { isOriginAllowed }) => {
     });
   });
 
-  return io;
+  return server;
 };
 
 /**
@@ -153,11 +164,12 @@ const attachRoomSocket = (httpServer, { isOriginAllowed }) => {
  * @returns {Promise<void>}
  */
 const publishRoomStatusBreakdown = async (hotelId) => {
-  if (!io || !hotelId) return;
+  const server = getIo();
+  if (!server || !hotelId) return;
 
   try {
     const roomStatusBreakdown = await dashboardModel.getHotelRoomStatusSummary(hotelId);
-    io.to(hotelChannel(hotelId)).emit(ROOM_STATUS_BREAKDOWN_EVENT, {
+    server.to(hotelChannel(hotelId)).emit(ROOM_STATUS_BREAKDOWN_EVENT, {
       hotel_id: Number(hotelId),
       room_status_breakdown: roomStatusBreakdown,
     });
@@ -176,11 +188,12 @@ const publishRoomStatusBreakdown = async (hotelId) => {
  * @returns {Promise<void>}
  */
 const publishRoomCategoryCounts = async (hotelId) => {
-  if (!io || !hotelId) return;
+  const server = getIo();
+  if (!server || !hotelId) return;
 
   try {
     const counts = await roomTypeModel.getHotelRoomCategoryCounts(hotelId);
-    io.to(hotelChannel(hotelId)).emit(ROOM_CATEGORY_COUNTS_EVENT, {
+    server.to(hotelChannel(hotelId)).emit(ROOM_CATEGORY_COUNTS_EVENT, {
       hotel_id: Number(hotelId),
       room_categories: counts.room_categories,
       room_status_summary: counts.room_status_summary,
@@ -198,13 +211,14 @@ const publishRoomCategoryCounts = async (hotelId) => {
  * @param {{ includeBreakdown?: boolean }} [options]
  */
 const publishRoomStatus = (room, { includeBreakdown = true } = {}) => {
-  if (!io || !room || !room.hotel_id || !room.id) return;
+  const server = getIo();
+  if (!server || !room || !room.hotel_id || !room.id) return;
 
   const currentBookingId = room.current_booking_id !== null && room.current_booking_id !== undefined
     ? Number(room.current_booking_id)
     : null;
 
-  io.to(hotelChannel(room.hotel_id)).emit(ROOM_STATUS_EVENT, {
+  server.to(hotelChannel(room.hotel_id)).emit(ROOM_STATUS_EVENT, {
     id: room.id,
     hotel_id: room.hotel_id,
     room_number: room.room_number,
@@ -229,9 +243,10 @@ const publishRoomStatus = (room, { includeBreakdown = true } = {}) => {
  * @param {Object|null} booking
  */
 const publishBookingDetail = (booking) => {
-  if (!io || !booking || !booking.hotel_id || !booking.id) return;
+  const server = getIo();
+  if (!server || !booking || !booking.hotel_id || !booking.id) return;
 
-  io.to(hotelChannel(booking.hotel_id)).emit(BOOKING_UPDATED_EVENT, booking);
+  server.to(hotelChannel(booking.hotel_id)).emit(BOOKING_UPDATED_EVENT, booking);
 };
 
 /**
@@ -251,7 +266,7 @@ const readDashboardDateRange = (payload) => {
  * @returns {Promise<void>}
  */
 const emitDashboardToSocket = async (socket) => {
-  if (!io || !socket?.data?.user?.hotel_id) return;
+  if (!getIo() || !socket?.data?.user?.hotel_id) return;
 
   const built = await getLiveDashboard({
     role: socket.data.user.role,
@@ -273,14 +288,15 @@ const emitDashboardToSocket = async (socket) => {
  * @returns {Promise<void>}
  */
 const emitHotelDashboards = async (hotelId) => {
-  if (!io || !hotelId) return;
+  const server = getIo();
+  if (!server || !hotelId) return;
 
-  const room = io.sockets.adapter.rooms.get(hotelChannel(hotelId));
+  const room = server.sockets.adapter.rooms.get(hotelChannel(hotelId));
   if (!room || room.size === 0) return;
 
   const groups = new Map();
   for (const socketId of room) {
-    const socket = io.sockets.sockets.get(socketId);
+    const socket = server.sockets.sockets.get(socketId);
     if (!socket?.data?.user) continue;
     const role = socket.data.user.role;
     const dateRange = socket.data.dashboardDateRange || defaultDashboardDateRange(role);
@@ -315,7 +331,7 @@ const emitHotelDashboards = async (hotelId) => {
  * @param {number|string} hotelId
  */
 const scheduleHotelDashboard = (hotelId) => {
-  if (!io || !hotelId) return;
+  if (!getIo() || !hotelId) return;
   const key = Number(hotelId);
   if (!Number.isInteger(key) || key <= 0) return;
 
@@ -334,14 +350,16 @@ const scheduleHotelDashboard = (hotelId) => {
  * @param {number|string} hotelId
  */
 const disconnectHotel = (hotelId) => {
-  if (!io) return;
-  io.in(hotelChannel(hotelId)).disconnectSockets(true);
+  const server = getIo();
+  if (!server) return;
+  server.in(hotelChannel(hotelId)).disconnectSockets(true);
 };
 
 const closeRoomSocket = () => {
-  if (!io) return;
-  io.close();
-  io = null;
+  const server = getIo();
+  if (!server) return;
+  server.close();
+  clearSocketServer();
 };
 
 module.exports = {
@@ -350,9 +368,14 @@ module.exports = {
   publishRoomStatusBreakdown,
   publishRoomCategoryCounts,
   publishBookingDetail,
+  publishHotelEvent,
+  publishUserEvent,
   scheduleHotelDashboard,
   disconnectHotel,
   closeRoomSocket,
+  hotelChannel,
+  userChannel,
+  SOCKET_EVENTS,
   ROOM_STATUS_EVENT,
   ROOM_STATUS_BREAKDOWN_EVENT,
   ROOM_CATEGORY_COUNTS_EVENT,

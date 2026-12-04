@@ -1,4 +1,4 @@
-﻿﻿/**
+﻿/**
  * Email Queue Worker.
  * Processes transactional email jobs dispatched through BullMQ or the in-memory fallback queue.
  */
@@ -7,6 +7,7 @@ const {
   sendHotelRegisteredEmail,
   sendStaffUserCreatedEmail,
   sendHotelStatusChangedEmail,
+  sendGuestMessageEmail,
   maskEmail,
 } = require('../services/emailService');
 
@@ -41,6 +42,13 @@ const processEmailJob = async (job) => {
       return await sendHotelStatusChangedEmail({
         ...data,
         adminEmail: to,
+      });
+
+    case 'GUEST_MESSAGE':
+      return await sendGuestMessageEmail({
+        ...data,
+        email: to,
+        to,
       });
 
     default:

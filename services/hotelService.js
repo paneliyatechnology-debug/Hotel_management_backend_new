@@ -15,7 +15,7 @@ const paymentMethodModel = require('../models/paymentMethodModel');
 const { checkEmailExistsGlobally } = require('../utils/emailValidator');
 const { queueEmail } = require('../queues/emailQueue');
 const { buildPortalLinks } = require('../utils/frontendUrl');
-const { disconnectHotel, scheduleHotelDashboard } = require('../sockets/roomSocket');
+const { disconnectHotel, scheduleHotelDashboard, publishHotelEvent, SOCKET_EVENTS } = require('../sockets/roomSocket');
 const {
   generateAccessToken,
   generateRefreshToken,
@@ -117,6 +117,37 @@ const buildSettingsValues = (payload, { withDefaults = false } = {}) => {
     settings.policies = JSON.stringify(DEFAULT_POLICIES);
   }
 
+  if (payload.tax_inclusive !== undefined) {
+    settings.tax_inclusive = toBoolean(payload.tax_inclusive);
+  } else if (withDefaults) {
+    settings.tax_inclusive = false;
+  }
+
+  if (payload.bookings_closed !== undefined) {
+    settings.bookings_closed = toBoolean(payload.bookings_closed);
+  } else if (withDefaults) {
+    settings.bookings_closed = false;
+  }
+
+  if (payload.advance_payment_options !== undefined) {
+    const options = parseAdvanceOptions(payload.advance_payment_options);
+    settings.advance_payment_options = JSON.stringify(options || [40, 100]);
+  } else if (withDefaults) {
+    settings.advance_payment_options = JSON.stringify([40, 100]);
+  }
+
+  if (payload.razorpay_fee_percent !== undefined && payload.razorpay_fee_percent !== '') {
+    settings.razorpay_fee_percent = Number(payload.razorpay_fee_percent);
+  } else if (withDefaults) {
+    settings.razorpay_fee_percent = 2;
+  }
+
+  if (payload.platform_fee_percent !== undefined && payload.platform_fee_percent !== '') {
+    settings.platform_fee_percent = Number(payload.platform_fee_percent);
+  } else if (withDefaults) {
+    settings.platform_fee_percent = 2;
+  }
+
   // Empty upi_id clears the column.
   if (settings.upi_id === '') settings.upi_id = null;
 
@@ -180,6 +211,15 @@ const calculateTrialDates = () => {
  * @param {Array<Object>|Object} files - Files from multer
  * @returns {Promise<string|null>} Public logo URL, or null when no logo was sent
  */
+const DOCUMENT_FIELD_MAP = {
+  logo: { column: 'logo', folder: 'hotels/logos' },
+  logo_image: { column: 'logo', folder: 'hotels/logos' },
+  file: { column: 'logo', folder: 'hotels/logos' },
+  gst_certificate: { column: 'gst_certificate_url', folder: 'hotels/documents' },
+  pan_card_document: { column: 'pan_card_document_url', folder: 'hotels/documents' },
+  business_license: { column: 'business_license_url', folder: 'hotels/documents' },
+};
+
 const uploadHotelLogo = async (files) => {
   const logoFile = Array.isArray(files)
     ? files.find((f) => f.fieldname === 'logo' || f.fieldname === 'logo_image' || f.fieldname === 'file')
@@ -196,6 +236,55 @@ const uploadHotelLogo = async (files) => {
       HTTP_STATUS.INTERNAL_SERVER_ERROR
     );
   }
+};
+
+/**
+ * Upload logo and optional hotel documents from multipart fields.
+ * @param {Array<Object>|Object} files
+ * @returns {Promise<Object>} Column map of uploaded URLs
+ */
+const uploadHotelMedia = async (files) => {
+  const list = Array.isArray(files)
+    ? files
+    : Object.values(files || {})
+        .flat()
+        .filter(Boolean);
+
+  const updates = {};
+  for (const file of list) {
+    if (!file?.buffer || !file.fieldname) continue;
+    const meta = DOCUMENT_FIELD_MAP[file.fieldname];
+    if (!meta) continue;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const uploadResult = await uploadService.uploadFile(file, meta.folder);
+      if (uploadResult?.imageUrl) updates[meta.column] = uploadResult.imageUrl;
+    } catch (s3Error) {
+      throw new AppError(
+        `Failed to upload ${file.fieldname}: ${s3Error.message}`,
+        HTTP_STATUS.INTERNAL_SERVER_ERROR
+      );
+    }
+  }
+  return updates;
+};
+
+const parseAdvanceOptions = (value) => {
+  if (value === undefined || value === null || value === '') return null;
+  let list = value;
+  if (typeof value === 'string') {
+    try {
+      list = JSON.parse(value);
+    } catch {
+      list = String(value)
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+  }
+  if (!Array.isArray(list)) return null;
+  const cleaned = [...new Set(list.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0 && n <= 100))];
+  return cleaned.length ? cleaned : [40, 100];
 };
 
 /**
@@ -428,7 +517,14 @@ const registerHotel = async (payload, res = null, files = [], actor = null) => {
   });
 
   // 7. Generate Authentication Tokens & Set HttpOnly Cookies
-  const accessToken = generateAccessToken(createdAdminUser.id, createdAdminUser.role, createdHotel.id);
+  const roleService = require('./roleService');
+  const access = await roleService.resolveUserAccess(createdAdminUser.role, createdHotel.id);
+  const accessToken = generateAccessToken(createdAdminUser.id, createdAdminUser.role, createdHotel.id, {
+    role_id: access.role?.id || null,
+    role_name: access.role?.name || createdAdminUser.role,
+    permissions: access.permissions || [],
+    permission_version: access.role?.permission_version || 1,
+  });
   const refreshToken = generateRefreshToken(createdAdminUser.id, createdHotel.id);
 
   if (res) {
@@ -564,10 +660,8 @@ const buildProfileUpdates = (payload) => {
  * @returns {Promise<{ id: number }>} Id of the affected record
  */
 const saveHotelUpdate = async (existing, updates, files, reqUser) => {
-  const logoUrl = await uploadHotelLogo(files);
-  if (logoUrl) {
-    updates.logo = logoUrl;
-  }
+  const mediaUpdates = await uploadHotelMedia(files);
+  Object.assign(updates, mediaUpdates);
 
   if (Object.keys(updates).length === 0) {
     throw new AppError('Send at least one field to update.', HTTP_STATUS.BAD_REQUEST);
@@ -595,7 +689,13 @@ const saveHotelUpdate = async (existing, updates, files, reqUser) => {
     ),
   });
 
-  scheduleHotelDashboard(existing.id);
+  publishHotelEvent(existing.id, SOCKET_EVENTS.HOTEL_UPDATED, {
+    id: existing.id,
+    name: existing.name,
+  }, { refreshDashboard: true });
+  publishHotelEvent(existing.id, SOCKET_EVENTS.SETTINGS_UPDATED, {
+    hotel_id: existing.id,
+  });
   return { id: existing.id };
 };
 
@@ -638,7 +738,10 @@ const updateHotel = async (id, payload, files = [], reqUser) => {
       hotelId: existing.id,
       description: `Hotel '${existing.name}' subscription updated.`,
     });
-    scheduleHotelDashboard(existing.id);
+    publishHotelEvent(existing.id, SOCKET_EVENTS.SUBSCRIPTION_UPDATED, {
+      id: existing.id,
+      subscription_plan_id: existing.subscription_plan_id,
+    }, { refreshDashboard: true });
     return { id: existing.id };
   }
 
@@ -758,6 +861,12 @@ const setHotelActive = async (id, isActive, reqUser, reason = '') => {
   const active = toBoolean(isActive);
 
   await hotelModel.updateHotel(hotel.id, { is_active: active });
+
+  publishHotelEvent(hotel.id, SOCKET_EVENTS.HOTEL_STATUS_UPDATED, {
+    id: hotel.id,
+    name: hotel.name,
+    is_active: active,
+  }, { refreshDashboard: active });
 
   if (!active) {
     disconnectHotel(hotel.id);

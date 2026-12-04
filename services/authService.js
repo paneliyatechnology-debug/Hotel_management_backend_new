@@ -126,8 +126,17 @@ const verifyAndLogin = async (user, password, res, requestMeta) => {
   await userModel.clearLockoutAndSetLogin(user.id);
   await recordUserEvent(user, requestMeta, AUDIT_ACTIONS.LOGIN, `${user.email} logged in.`);
 
+  const roleService = require('./roleService');
+  const access = await roleService.resolveUserAccess(user.role, user.hotel_id || null);
+  const accessClaims = {
+    role_id: access.role?.id || null,
+    role_name: access.role?.name || user.role,
+    permissions: access.permissions || [],
+    permission_version: access.role?.permission_version || 1,
+  };
+
   // Generate tokens & set cookies
-  const accessToken = generateAccessToken(user.id, user.role, user.hotel_id);
+  const accessToken = generateAccessToken(user.id, user.role, user.hotel_id, accessClaims);
   const refreshToken = generateRefreshToken(user.id, user.hotel_id);
   setAuthCookies(res, accessToken, refreshToken);
 
@@ -142,6 +151,10 @@ const verifyAndLogin = async (user, password, res, requestMeta) => {
       name: user.name,
       email: user.email,
       role: user.role,
+      role_id: accessClaims.role_id,
+      role_name: accessClaims.role_name,
+      permissions: accessClaims.permissions,
+      permission_version: accessClaims.permission_version,
       phone: user.phone || '',
       hotel_id: user.hotel_id || null,
       is_active: Boolean(user.is_active),
@@ -238,7 +251,16 @@ const refreshToken = async (token, res) => {
     throw hotelErr;
   }
 
-  const newAccessToken = generateAccessToken(user.id, user.role, user.hotel_id);
+  const roleService = require('./roleService');
+  const access = await roleService.resolveUserAccess(user.role, user.hotel_id || null);
+  const accessClaims = {
+    role_id: access.role?.id || null,
+    role_name: access.role?.name || user.role,
+    permissions: access.permissions || [],
+    permission_version: access.role?.permission_version || 1,
+  };
+
+  const newAccessToken = generateAccessToken(user.id, user.role, user.hotel_id, accessClaims);
   const newRefreshToken = generateRefreshToken(user.id, user.hotel_id);
   setAuthCookies(res, newAccessToken, newRefreshToken);
 
@@ -250,6 +272,10 @@ const refreshToken = async (token, res) => {
       name: user.name,
       email: user.email,
       role: user.role,
+      role_id: accessClaims.role_id,
+      role_name: accessClaims.role_name,
+      permissions: accessClaims.permissions,
+      permission_version: accessClaims.permission_version,
       hotel_id: user.hotel_id || null,
       is_active: Boolean(user.is_active),
       is_disabled: Boolean(user.is_disabled),
@@ -463,12 +489,19 @@ const getProfile = async (userId) => {
 
   const hotel = await loadProfileHotel(user);
 
+  const roleService = require('./roleService');
+  const access = await roleService.resolveUserAccess(user.role, user.hotel_id || null);
+
   return {
     id: user.id,
     name: user.name,
     email: user.email,
     phone: user.phone || '',
     role: user.role,
+    role_id: access.role?.id || null,
+    role_name: access.role?.name || user.role,
+    permissions: access.permissions || [],
+    permission_version: access.role?.permission_version || 1,
     hotel_id: user.hotel_id || null,
     is_active: Boolean(user.is_active),
     is_disabled: Boolean(user.is_disabled),

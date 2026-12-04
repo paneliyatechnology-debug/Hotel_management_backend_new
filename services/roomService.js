@@ -470,6 +470,193 @@ const deleteRoom = async (id, reqUser = null) => {
   return { id: existing.id };
 };
 
+const pad2 = (n) => String(n).padStart(2, '0');
+const toYmd = (date) =>
+  `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+const parseYmd = (ymd) => {
+  const [y, m, d] = String(ymd || '').slice(0, 10).split('-').map(Number);
+  if (!y || !m || !d) return null;
+  return new Date(y, m - 1, d);
+};
+const enumerateDates = (startYmd, endYmd) => {
+  const start = parseYmd(startYmd);
+  const end = parseYmd(endYmd);
+  if (!start || !end || start > end) return [];
+  const dates = [];
+  const cursor = new Date(start);
+  while (cursor <= end) {
+    dates.push(toYmd(cursor));
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return dates;
+};
+
+const resolveRoomPriceScopeRange = (scope, startDate, year, month) => {
+  const start = parseYmd(startDate);
+  if (!start) {
+    throw new AppError('start_date must be a valid YYYY-MM-DD date.', HTTP_STATUS.BAD_REQUEST, [
+      { field: 'start_date', message: 'start_date must be a valid YYYY-MM-DD date.' },
+    ]);
+  }
+  const y = Number(year) || start.getFullYear();
+  const m = Number(month) || start.getMonth() + 1;
+  const monthStart = `${y}-${pad2(m)}-01`;
+  const monthEnd = toYmd(new Date(y, m, 0));
+  const startYmd = toYmd(start);
+  const normalized = String(scope || 'DATE').toUpperCase();
+
+  if (normalized === 'MONTH') {
+    return { startDate: monthStart, endDate: monthEnd, scope: 'MONTH' };
+  }
+  if (normalized === 'FUTURE') {
+    if (startYmd > monthEnd) {
+      throw new AppError('start_date is outside the selected month.', HTTP_STATUS.BAD_REQUEST);
+    }
+    const from = startYmd < monthStart ? monthStart : startYmd;
+    return { startDate: from, endDate: monthEnd, scope: 'FUTURE' };
+  }
+  return { startDate: startYmd, endDate: startYmd, scope: 'DATE' };
+};
+
+const assertRoomHotelAccess = async (id, reqUser) => {
+  const room = await roomModel.findRoomById(id);
+  if (!room) {
+    throw new AppError('Physical room not found.', HTTP_STATUS.NOT_FOUND);
+  }
+  const hotelId = resolveHotelId(reqUser);
+  if (Number(room.hotel_id) !== hotelId) {
+    throw new AppError(
+      'Access denied. You do not have permission to manage prices for another hotel.',
+      HTTP_STATUS.FORBIDDEN
+    );
+  }
+  return { room, hotelId };
+};
+
+/**
+ * GET /api/v1/rooms/prices?room_ids=&start_date=&end_date=
+ * Applicable nightly prices for one or more rooms across a date range (inclusive).
+ */
+const getRoomPrices = async (query = {}, reqUser = null) => {
+  const hotelId = resolveHotelId(reqUser);
+  const roomIds = String(query.room_ids || query.room_id || '')
+    .split(',')
+    .map((id) => Number(String(id).trim()))
+    .filter((id) => Number.isInteger(id) && id > 0);
+
+  if (!roomIds.length) {
+    throw new AppError('room_ids is required.', HTTP_STATUS.BAD_REQUEST, [
+      { field: 'room_ids', message: 'Provide one or more room IDs.' },
+    ]);
+  }
+
+  const startDate = query.start_date || query.date;
+  const endDate = query.end_date || query.start_date || query.date;
+  if (!startDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(startDate))) {
+    throw new AppError('start_date must be YYYY-MM-DD.', HTTP_STATUS.BAD_REQUEST, [
+      { field: 'start_date', message: 'start_date must be YYYY-MM-DD.' },
+    ]);
+  }
+  if (!endDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(endDate))) {
+    throw new AppError('end_date must be YYYY-MM-DD.', HTTP_STATUS.BAD_REQUEST, [
+      { field: 'end_date', message: 'end_date must be YYYY-MM-DD.' },
+    ]);
+  }
+
+  const pricingService = require('./pricingService');
+  return pricingService.getApplicableRoomPrices({
+    roomIds,
+    startDate,
+    endDate,
+    exclusiveEnd: false,
+    hotelId,
+  });
+};
+
+/**
+ * PUT /api/v1/rooms/:id/prices
+ * Upsert date-wise price for one room. Never changes rooms.custom_price_per_night.
+ */
+const updateRoomPrices = async (id, body = {}, reqUser = null) => {
+  const { room, hotelId } = await assertRoomHotelAccess(id, reqUser);
+  const price = Number(body.price);
+  if (Number.isNaN(price) || price < 0) {
+    throw new AppError('price must be a number greater than or equal to 0.', HTTP_STATUS.BAD_REQUEST, [
+      { field: 'price', message: 'price must be a number greater than or equal to 0.' },
+    ]);
+  }
+
+  const range = resolveRoomPriceScopeRange(
+    body.scope,
+    body.start_date || body.date,
+    body.year,
+    body.month
+  );
+  const dates = enumerateDates(range.startDate, range.endDate);
+  const roomDailyPriceModel = require('../models/roomDailyPriceModel');
+  const updated = await roomDailyPriceModel.upsertMany(
+    hotelId,
+    room.id,
+    dates.map((date) => ({ date, price }))
+  );
+
+  await auditService.record({
+    actor: reqUser,
+    action: AUDIT_ACTIONS.UPDATE,
+    entityType: AUDIT_ENTITIES.ROOM,
+    entityId: room.id,
+    hotelId,
+    description: `Room ${room.room_number} date prices updated (${range.scope}).`,
+  });
+
+  return {
+    room_id: room.id,
+    scope: range.scope,
+    start_date: range.startDate,
+    end_date: range.endDate,
+    price,
+    updated_days: updated,
+  };
+};
+
+/**
+ * DELETE /api/v1/rooms/:id/prices
+ * Remove date overrides so pricing falls back to default / category calendar.
+ */
+const resetRoomPrices = async (id, body = {}, reqUser = null) => {
+  const { room, hotelId } = await assertRoomHotelAccess(id, reqUser);
+  const range = resolveRoomPriceScopeRange(
+    body.scope,
+    body.start_date || body.date,
+    body.year,
+    body.month
+  );
+  const roomDailyPriceModel = require('../models/roomDailyPriceModel');
+  const deleted = await roomDailyPriceModel.deleteInRange(room.id, range.startDate, range.endDate);
+
+  await auditService.record({
+    actor: reqUser,
+    action: AUDIT_ACTIONS.UPDATE,
+    entityType: AUDIT_ENTITIES.ROOM,
+    entityId: room.id,
+    hotelId,
+    description: `Room ${room.room_number} date prices reset (${range.scope}).`,
+  });
+
+  const pricingService = require('./pricingService');
+  const [pricedRoom] = await pricingService.loadRoomsForPricing([room.id], hotelId);
+  const defaultPrice = pricingService.defaultRoomPrice(pricedRoom || room);
+
+  return {
+    room_id: room.id,
+    scope: range.scope,
+    start_date: range.startDate,
+    end_date: range.endDate,
+    deleted_days: deleted,
+    default_price: defaultPrice,
+  };
+};
+
 module.exports = {
   createRoom,
   getRooms,
@@ -478,4 +665,7 @@ module.exports = {
   updateRoomStatus,
   releaseCleanedRooms,
   deleteRoom,
+  getRoomPrices,
+  updateRoomPrices,
+  resetRoomPrices,
 };

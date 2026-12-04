@@ -9,7 +9,9 @@ module.exports = {
       user: process.env.DB_USER || 'root',
       password: process.env.DB_PASSWORD || '',
       database: process.env.DB_NAME || 'hotel_management_db',
-      charset: 'utf8mb4'
+      charset: 'utf8mb4',
+      // Keep MySQL DATE values as YYYY-MM-DD so calendar pricing keys match.
+      dateStrings: true,
     },
     pool: {
       min: 2,
@@ -32,7 +34,8 @@ module.exports = {
       user: process.env.DB_TEST_USER || process.env.DB_USER || 'root',
       password: process.env.DB_TEST_PASSWORD !== undefined ? process.env.DB_TEST_PASSWORD : (process.env.DB_PASSWORD || ''),
       database: process.env.DB_TEST_NAME || 'hotel_management_test_db',
-      charset: 'utf8mb4'
+      charset: 'utf8mb4',
+      dateStrings: true,
     },
     pool: {
       min: 1,
@@ -55,7 +58,8 @@ module.exports = {
       user: process.env.DB_USER,
       password: process.env.DB_PASSWORD,
       database: process.env.DB_NAME,
-      charset: 'utf8mb4'
+      charset: 'utf8mb4',
+      dateStrings: true,
     },
     pool: {
       min: 2,

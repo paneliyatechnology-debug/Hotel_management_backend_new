@@ -44,7 +44,22 @@ const getDashboardSummaryQueryValidator = [
     .withMessage('hotel_id must be a positive integer.'),
 ];
 
+const getRevenueTrendQueryValidator = [
+  query('range')
+    .optional()
+    .trim()
+    .toLowerCase()
+    .isIn(['last_7_days', 'last_6_months'])
+    .withMessage('range must be last_7_days or last_6_months.'),
+
+  query('hotel_id')
+    .optional()
+    .isInt({ min: 1 })
+    .withMessage('hotel_id must be a positive integer.'),
+];
+
 module.exports = {
   getDashboardQueryValidator,
   getDashboardSummaryQueryValidator,
+  getRevenueTrendQueryValidator,
 };

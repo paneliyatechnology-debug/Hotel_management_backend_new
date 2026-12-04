@@ -7,7 +7,13 @@ const bookingModel = require('../models/bookingModel');
 const bookingPaymentModel = require('../models/bookingPaymentModel');
 const paymentMethodModel = require('../models/paymentMethodModel');
 const roomModel = require('../models/roomModel');
-const { publishBookingDetail, scheduleHotelDashboard } = require('../sockets/roomSocket');
+const pricingService = require('./pricingService');
+const {
+  publishBookingDetail,
+  scheduleHotelDashboard,
+  publishHotelEvent,
+  SOCKET_EVENTS,
+} = require('../sockets/roomSocket');
 const uploadService = require('./uploadService');
 const auditService = require('./auditService');
 const db = require('../database/knex');
@@ -225,11 +231,25 @@ const parseRoomIds = (value, { required = false } = {}) => {
 };
 
 /**
- * Accompanying guest names from create/update body.
- * Accepts guests / guest_names as a JSON string, string array, or [{ name }].
+ * Parse boolean-ish request values (true/false, 1/0, "true"/"false").
+ * @param {*} value
+ * @returns {boolean|null} null when omitted / unrecognized
+ */
+const parseBooleanFlag = (value) => {
+  if (value === undefined || value === null || value === '') return null;
+  if (typeof value === 'boolean') return value;
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes'].includes(normalized)) return true;
+  if (['false', '0', 'no'].includes(normalized)) return false;
+  return null;
+};
+
+/**
+ * Accompanying guests from create/update body.
+ * Accepts guests / guest_names as a JSON string, string array, or [{ name, mobile }].
  * Completely optional; does not touch or populate primary_guest_name.
  * @param {Object} body
- * @returns {string[]|null} null when omitted, string[] when provided
+ * @returns {Array<{name: string, mobile: string|null}>|null} null when omitted
  */
 const parseGuestNames = (body) => {
   const raw = body.guests !== undefined ? body.guests : body.guest_names;
@@ -259,18 +279,26 @@ const parseGuestNames = (body) => {
     ]);
   }
 
-  const names = list.map((item) => {
-    if (item && typeof item === 'object') return String(item.name || '').trim();
-    return String(item || '').trim();
-  }).filter(Boolean);
+  const guests = list.map((item) => {
+    if (item && typeof item === 'object') {
+      return {
+        name: String(item.name || '').trim(),
+        mobile: String(item.mobile || item.mobile_number || item.phone || '').trim() || null,
+      };
+    }
+    return {
+      name: String(item || '').trim(),
+      mobile: null,
+    };
+  }).filter((guest) => Boolean(guest.name));
 
-  if (names.some((name) => name.length < 2 || name.length > 255)) {
+  if (guests.some((guest) => guest.name.length < 2 || guest.name.length > 255)) {
     throw new AppError('Each guest name must be between 2 and 255 characters.', HTTP_STATUS.BAD_REQUEST, [
       { field: 'guests', message: 'Each guest name must be between 2 and 255 characters.' },
     ]);
   }
 
-  return names;
+  return guests;
 };
 
 /**
@@ -468,10 +496,12 @@ const replaceBookingPayment = async (booking, paidAmount, method, bookingPayment
 
 /**
  * Push the saved booking to the hotel socket. A socket failure does not change the API result.
+ * Always emits booking:updated (full detail). Optionally emits a more specific event too.
  * @param {number|string} bookingId
+ * @param {{ event?: string }} [options]
  * @returns {Promise<void>}
  */
-const notifyBookingUpdated = async (bookingId) => {
+const notifyBookingUpdated = async (bookingId, { event = SOCKET_EVENTS.BOOKING_UPDATED } = {}) => {
   try {
     const booking = await bookingModel.findBookingById(bookingId, {
       includeDeleted: true,
@@ -479,7 +509,34 @@ const notifyBookingUpdated = async (bookingId) => {
     });
     if (!booking) return;
     const paymentHistory = await bookingPaymentModel.findPaymentsByBookingId(booking.id);
-    publishBookingDetail({ ...booking, payment_history: paymentHistory });
+    const detail = { ...booking, payment_history: paymentHistory };
+    publishBookingDetail(detail);
+    if (event && event !== SOCKET_EVENTS.BOOKING_UPDATED) {
+      publishHotelEvent(booking.hotel_id, event, {
+        id: booking.id,
+        booking_number: booking.booking_number,
+        booking_status: booking.booking_status,
+        payment_status: booking.payment_status,
+        check_in_date: booking.check_in_date,
+        check_out_date: booking.check_out_date,
+      });
+    }
+    if (
+      event === SOCKET_EVENTS.BOOKING_CHECKED_OUT ||
+      booking.payment_status === 'PAID' ||
+      booking.payment_status === 'PARTIALLY_PAID'
+    ) {
+      publishHotelEvent(booking.hotel_id, SOCKET_EVENTS.PAYMENT_UPDATED, {
+        booking_id: booking.id,
+        payment_status: booking.payment_status,
+        paid_amount: booking.paid_amount,
+        due_amount: booking.due_amount,
+      });
+    }
+    publishHotelEvent(booking.hotel_id, SOCKET_EVENTS.CALENDAR_UPDATED, {
+      booking_id: booking.id,
+      booking_status: booking.booking_status,
+    });
     scheduleHotelDashboard(booking.hotel_id);
   } catch (err) {
     console.error('[Booking] Failed to publish booking update:', err.message);
@@ -529,15 +586,22 @@ const calculatePricing = ({
   paid_amount = 0,
   rooms = [],
   numberOfNights = 1,
+  stay_base_amount = null,
 }) => {
   let baseAmount = Number(base_amount);
   if (isNaN(baseAmount) || baseAmount <= 0) {
-    // No base amount sent: add every room's nightly rate for the whole stay.
-    const nightlyTotal = rooms.reduce(
-      (sum, item) => sum + (Number(item?.custom_price_per_night) || 0),
-      0
-    );
-    baseAmount = nightlyTotal > 0 ? nightlyTotal * numberOfNights : 0;
+    const dateWiseTotal = Number(stay_base_amount);
+    if (Number.isFinite(dateWiseTotal) && dateWiseTotal > 0) {
+      // Sum of applicable nightly prices across the stay.
+      baseAmount = dateWiseTotal;
+    } else {
+      // Fallback: flat room default × nights when no date-wise series is available.
+      const nightlyTotal = rooms.reduce(
+        (sum, item) => sum + (Number(item?.custom_price_per_night) || 0),
+        0
+      );
+      baseAmount = nightlyTotal > 0 ? nightlyTotal * numberOfNights : 0;
+    }
   }
 
   const discountAmount = Math.max(0, Number(discount_amount) || 0);
@@ -606,22 +670,24 @@ const validateBookingPreconditions = async ({
   excludeBookingId = null,
   reqUser = null,
 }) => {
-  // 1. Date chronological validity
-  const inDate = new Date(checkInDate);
-  const outDate = new Date(checkOutDate);
+  // 1. Date chronological validity — normalize to YYYY-MM-DD (checkout exclusive).
+  const inYmd = pricingService.toYmd(checkInDate);
+  const outYmd = pricingService.toYmd(checkOutDate);
+  const inDate = pricingService.parseYmd ? pricingService.parseYmd(inYmd) : new Date(`${inYmd}T12:00:00`);
+  const outDate = pricingService.parseYmd ? pricingService.parseYmd(outYmd) : new Date(`${outYmd}T12:00:00`);
 
-  if (isNaN(inDate.getTime())) {
+  if (!inYmd || !inDate || Number.isNaN(inDate.getTime())) {
     throw new AppError('Invalid check_in_date format.', HTTP_STATUS.BAD_REQUEST, [
       { field: 'check_in_date', message: 'check_in_date must be a valid date.' },
     ]);
   }
-  if (isNaN(outDate.getTime())) {
+  if (!outYmd || !outDate || Number.isNaN(outDate.getTime())) {
     throw new AppError('Invalid check_out_date format.', HTTP_STATUS.BAD_REQUEST, [
       { field: 'check_out_date', message: 'check_out_date must be a valid date.' },
     ]);
   }
 
-  if (outDate <= inDate) {
+  if (outYmd <= inYmd) {
     throw new AppError(
       'Invalid booking dates: check_out_date must be strictly after check_in_date.',
       HTTP_STATUS.BAD_REQUEST,
@@ -630,7 +696,7 @@ const validateBookingPreconditions = async ({
   }
 
   const diffMs = outDate.getTime() - inDate.getTime();
-  const numberOfNights = Math.max(1, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+  const numberOfNights = Math.max(1, Math.round(diffMs / (1000 * 60 * 60 * 24)));
 
   // Hotel existence and every room are independent, so they are read together.
   const [hotel, roomRows] = await Promise.all([
@@ -689,7 +755,8 @@ const validateBookingPreconditions = async ({
   }
 
   // One overlap read for every room. The first room in the request still wins the error.
-  const overlapRows = await bookingModel.checkRoomsOverlaps(roomIds, inDate, outDate, { excludeBookingId });
+  // Pass YYYY-MM-DD so MySQL DATE compares without timezone shift.
+  const overlapRows = await bookingModel.checkRoomsOverlaps(roomIds, inYmd, outYmd, { excludeBookingId });
   const conflictsByRoom = new Map();
   for (const row of overlapRows) {
     const conflictRoomId = Number(row.conflict_room_id);
@@ -709,8 +776,8 @@ const validateBookingPreconditions = async ({
     const conflicts = conflictsByRoom.get(Number(room.id)) || [];
     if (conflicts.length === 0) continue;
     const first = conflicts[0];
-    const confStart = new Date(first.check_in_date).toISOString().slice(0, 10);
-    const confEnd = new Date(first.check_out_date).toISOString().slice(0, 10);
+    const confStart = pricingService.toYmd(first.check_in_date);
+    const confEnd = pricingService.toYmd(first.check_out_date);
     throw new AppError(
       `Room '${room.room_number}' is already booked from ${confStart} to ${confEnd} (Booking #${first.booking_number}). Overlapping bookings are not allowed.`,
       HTTP_STATUS.CONFLICT,
@@ -737,6 +804,20 @@ const validateBookingPreconditions = async ({
 const createBooking = async (body, files = [], reqUser = null) => {
   // hotel_id comes from the authenticated user token. Body hotel_id is ignored.
   const hotelId = resolveHotelId(reqUser);
+
+  const hotelRow = await db('hotels').where({ id: hotelId }).whereNull('deleted_at').first('bookings_closed', 'is_active');
+  if (!hotelRow) {
+    throw new AppError('Hotel not found.', HTTP_STATUS.NOT_FOUND);
+  }
+  if (!hotelRow.is_active) {
+    throw new AppError('This hotel is inactive. New bookings cannot be created.', HTTP_STATUS.FORBIDDEN);
+  }
+  if (hotelRow.bookings_closed) {
+    throw new AppError(
+      'New bookings are temporarily closed for this hotel. Re-open bookings from Hotel Information settings.',
+      HTTP_STATUS.FORBIDDEN
+    );
+  }
 
   const roomIds = parseRoomIds(body.room_id, { required: true });
 
@@ -769,7 +850,19 @@ const createBooking = async (body, files = [], reqUser = null) => {
     reqUser,
   });
 
-  // Calculate pricing breakdown. When base_amount is omitted, add every room's nightly rate.
+  // Date-wise nightly prices (room override → category calendar → room/type default).
+  const stayPricing = await pricingService.calculateStayBaseAmount({
+    roomIds,
+    checkInDate: inDate,
+    checkOutDate: outDate,
+    hotelId,
+  });
+  const roomPrices = stayPricing.rooms.map((room) => ({
+    room_id: room.room_id,
+    room_price: room.avg_nightly_price,
+  }));
+
+  // Calculate pricing breakdown. When base_amount is omitted, sum applicable nightly prices.
   const pricing = calculatePricing({
     base_amount: body.base_amount,
     discount_amount: body.discount_amount,
@@ -777,12 +870,19 @@ const createBooking = async (body, files = [], reqUser = null) => {
     paid_amount: body.paid_amount,
     rooms,
     numberOfNights,
+    stay_base_amount: stayPricing.base_amount,
   });
 
-  // Front desk create checks the guest in unless booking_status is sent.
-  const bookingStatus = resolveBookingStatus(body.booking_status, { fallback: 'CHECKED_IN' });
+  // Advance booking reserves for a future date without checking the guest in.
+  const isAdvanceBooking = parseBooleanFlag(body.is_advance_booking) === true;
+  const bookingStatus = resolveBookingStatus(body.booking_status, {
+    fallback: isAdvanceBooking ? 'CONFIRMED' : 'CHECKED_IN',
+  });
   if (bookingStatus === 'CHECKED_OUT') assertNoDueForCheckout(pricing.due_amount);
-  const paymentMethod = await resolvePaymentMethod(body.payment_method, hotelId);
+  // Payment method is only required when money was collected on create.
+  const paymentMethod = pricing.paid_amount > 0
+    ? await resolvePaymentMethod(body.payment_method, hotelId)
+    : null;
 
   // Guest photos and signatures arrive only as form-data files. The two folders upload together.
   const { imageFiles, signatureFiles } = categorizeUploadedFiles(files);
@@ -791,6 +891,19 @@ const createBooking = async (body, files = [], reqUser = null) => {
     uploadService.uploadFiles(imageFiles, 'bookings/images'),
     uploadService.uploadFiles(signatureFiles, 'bookings/signatures'),
   ]);
+
+  // Only stamp actual_check_in when the guest is actually checking in now.
+  let actualCheckIn = null;
+  if (bookingStatus === 'CHECKED_IN') {
+    actualCheckIn = body.actual_check_in ? new Date(body.actual_check_in) : now;
+  } else if (body.actual_check_in) {
+    actualCheckIn = new Date(body.actual_check_in);
+  }
+
+  const partySize = Math.max(1, 1 + guestNames.length);
+  const adultsCount = body.adults !== undefined
+    ? Math.max(1, Number(body.adults) || 1)
+    : partySize;
 
   const bookingData = {
     hotel_id: hotelId,
@@ -803,17 +916,19 @@ const createBooking = async (body, files = [], reqUser = null) => {
     created_by: createdBy,
     check_in_date: inDate,
     check_out_date: outDate,
-    actual_check_in: now,
+    actual_check_in: actualCheckIn,
     actual_check_out: body.actual_check_out
       ? new Date(body.actual_check_out)
       : (bookingStatus === 'CHECKED_OUT' ? now : null),
     number_of_nights: numberOfNights,
-    adults: Math.max(1, Number(body.adults) || 1),
+    adults: adultsCount,
     children: Math.max(0, Number(body.children) || 0),
     ...pricing,
+    room_prices: roomPrices,
     notes: body.notes ? String(body.notes).trim() : '',
     // payment_status in the pricing fields is still derived only from the amount paid.
     booking_status: bookingStatus,
+    is_advance_booking: isAdvanceBooking || bookingStatus === 'CONFIRMED',
     deleted_at: null,
   };
 
@@ -850,7 +965,7 @@ const createBooking = async (body, files = [], reqUser = null) => {
     description: `Booking ${newBooking.booking_number} created for ${primaryGuestName}.`,
   });
 
-  await notifyBookingUpdated(newBooking.id);
+  await notifyBookingUpdated(newBooking.id, { event: SOCKET_EVENTS.BOOKING_CREATED });
   return { id: newBooking.id };
 };
 
@@ -981,9 +1096,50 @@ const updateBooking = async (id, body, files = [], reqUser = null) => {
     reqUser,
   });
 
+  const datesOrRoomsChanged =
+    pricingService.toYmd(inDate) !== pricingService.toYmd(existing.check_in_date) ||
+    pricingService.toYmd(outDate) !== pricingService.toYmd(existing.check_out_date) ||
+    roomIds.map(Number).join(',') !== previousRoomIds.map(Number).join(',');
+
+  // Keep confirmed amounts unless the client sends a new base_amount or the stay itself changes.
+  let baseAmountInput =
+    body.base_amount !== undefined ? body.base_amount : existing.base_amount;
+  let stayBaseAmount = null;
+  let roomPrices = (existing.rooms || []).map((room) => ({
+    room_id: Number(room.id),
+    room_price: Number(room.room_price ?? room.custom_price_per_night) || 0,
+  }));
+
+  if (datesOrRoomsChanged && body.base_amount === undefined) {
+    const stayPricing = await pricingService.calculateStayBaseAmount({
+      roomIds,
+      checkInDate: inDate,
+      checkOutDate: outDate,
+      hotelId,
+    });
+    baseAmountInput = null;
+    stayBaseAmount = stayPricing.base_amount;
+    roomPrices = stayPricing.rooms.map((room) => ({
+      room_id: room.room_id,
+      room_price: room.avg_nightly_price,
+    }));
+  } else if (body.base_amount !== undefined || datesOrRoomsChanged) {
+    const stayPricing = await pricingService.calculateStayBaseAmount({
+      roomIds,
+      checkInDate: inDate,
+      checkOutDate: outDate,
+      hotelId,
+    });
+    stayBaseAmount = stayPricing.base_amount;
+    roomPrices = stayPricing.rooms.map((room) => ({
+      room_id: room.room_id,
+      room_price: room.avg_nightly_price,
+    }));
+  }
+
   // Calculate pricing breakdown
   const pricing = calculatePricing({
-    base_amount: body.base_amount !== undefined ? body.base_amount : existing.base_amount,
+    base_amount: baseAmountInput,
     discount_amount: body.discount_amount !== undefined ? body.discount_amount : existing.discount_amount,
     // Extra charges and the late checkout charge are set only by the checkout API. An update keeps them and taxes them with the room charge.
     extra_charges_total: existing.extra_charges_total,
@@ -993,11 +1149,13 @@ const updateBooking = async (id, body, files = [], reqUser = null) => {
     paid_amount: paidAmountProvided ? body.paid_amount : existing.paid_amount,
     rooms,
     numberOfNights,
+    stay_base_amount: stayBaseAmount,
   });
 
   const updatePayload = {
     room_id: roomIds[0],
     room_ids: roomIds,
+    room_prices: roomPrices,
     check_in_date: inDate,
     check_out_date: outDate,
     number_of_nights: numberOfNights,
@@ -1018,6 +1176,9 @@ const updateBooking = async (id, body, files = [], reqUser = null) => {
   if (hasGuestList) {
     const guestNames = parseGuestNames(body);
     updatePayload.guest_names = guestNames || [];
+    if (body.adults === undefined) {
+      updatePayload.adults = Math.max(1, 1 + (guestNames || []).length);
+    }
   }
   if (body.mobile_number) updatePayload.mobile_number = String(body.mobile_number).trim();
   if (body.email !== undefined) updatePayload.email = resolveGuestEmail(body.email);
@@ -1031,6 +1192,8 @@ const updateBooking = async (id, body, files = [], reqUser = null) => {
   if (body.adults !== undefined) updatePayload.adults = Math.max(1, Number(body.adults) || 1);
   if (body.children !== undefined) updatePayload.children = Math.max(0, Number(body.children) || 0);
   if (body.notes !== undefined) updatePayload.notes = body.notes ? String(body.notes).trim() : '';
+  const advanceFlag = parseBooleanFlag(body.is_advance_booking);
+  if (advanceFlag !== null) updatePayload.is_advance_booking = advanceFlag;
 
   // Guest photos and signatures arrive only as form-data files.
   const { imageFiles, signatureFiles } = categorizeUploadedFiles(files);
@@ -1183,7 +1346,7 @@ const checkOutBooking = async (id, body = {}, reqUser = null) => {
     changes: auditService.diffChanges(existing, updates),
   });
 
-  await notifyBookingUpdated(existing.id);
+  await notifyBookingUpdated(existing.id, { event: SOCKET_EVENTS.BOOKING_CHECKED_OUT });
   return { id: existing.id };
 };
 
@@ -1222,7 +1385,7 @@ const updateBookingStatus = async (id, body = {}, reqUser = null) => {
     changes: auditService.diffChanges(existing, { booking_status: status }),
   });
 
-  await notifyBookingUpdated(existing.id);
+  await notifyBookingUpdated(existing.id, { event: SOCKET_EVENTS.BOOKING_STATUS_CHANGED });
   return { id: existing.id };
 };
 
@@ -1235,8 +1398,225 @@ const updateBookingStatus = async (id, body = {}, reqUser = null) => {
 const getBookingDetails = async (id, reqUser = null) => {
   const booking = await getBookingById(id, reqUser);
   const paymentHistory = await bookingPaymentModel.findPaymentsByBookingId(booking.id);
+  const total = Number(booking.total_amount) || 0;
+  const paid = Number(booking.paid_amount) || 0;
+  const advancePaymentPercent = total > 0 ? Math.round((paid / total) * 100) : 0;
+  const roomPrice = Array.isArray(booking.rooms) && booking.rooms.length > 0
+    ? Number(booking.rooms[0].room_price ?? booking.rooms[0].custom_price_per_night) || 0
+    : (Number(booking.number_of_nights) > 0
+      ? Math.round((Number(booking.base_amount) || 0) / Number(booking.number_of_nights))
+      : Number(booking.base_amount) || 0);
 
-  return { ...booking, payment_history: paymentHistory };
+  return {
+    ...booking,
+    payment_history: paymentHistory,
+    advance_payment_percent: advancePaymentPercent,
+    room_price: roomPrice,
+    booking_source: booking.booking_source || booking.source || 'Walk-in',
+  };
+};
+
+/**
+ * Build month calendar cells with room status chips for the Bookings module UI.
+ * @param {Object} query
+ * @param {Object} reqUser
+ */
+const getBookingCalendar = async (query = {}, reqUser = null) => {
+  const hotelId = resolveHotelId(reqUser);
+  const now = new Date();
+  const year = Number(query.year) || now.getFullYear();
+  const month = Number(query.month) || now.getMonth() + 1;
+  if (month < 1 || month > 12 || year < 2000 || year > 2100) {
+    throw new AppError('Invalid year or month for booking calendar.', HTTP_STATUS.BAD_REQUEST);
+  }
+
+  const raw = await bookingModel.findCalendarMonthData(hotelId, year, month);
+  const daysInMonth = new Date(year, month, 0).getDate();
+  const todayStr = [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+  ].join('-');
+
+  const toYmd = (value) => {
+    if (!value) return '';
+    if (typeof value === 'string') {
+      // Keep calendar dates stable for ISO timestamps (avoid UTC day-shift issues).
+      const m = value.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (m) return m[1];
+      return value.slice(0, 10);
+    }
+    try {
+      const d = value instanceof Date ? value : new Date(value);
+      if (Number.isNaN(d.getTime())) return '';
+      return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const days = {};
+  const day_summaries = {};
+  for (let d = 1; d <= daysInMonth; d += 1) {
+    const dayStr = `${year}-${String(month).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const chips = [];
+    const occupiedByRoomId = new Map();
+
+    const placeStay = (booking, { preferActive = true } = {}) => {
+      const ci = toYmd(booking.check_in_date);
+      const co = toYmd(booking.check_out_date);
+      if (!ci || !co) return;
+      // Occupied nights are half-open [check_in, check_out). Checkout day is free for the next guest.
+      if (dayStr < ci || dayStr >= co) return;
+
+      const bookingStatus = String(booking.booking_status || '').toUpperCase();
+      const stillInHouse = bookingStatus === 'CHECKED_IN';
+      const isHistory = bookingStatus === 'CHECKED_OUT';
+      // After checkout, free the room from today forward so it can be checked in again.
+      if (isHistory && dayStr >= todayStr) return;
+
+      let status = stillInHouse ? 'OCCUPIED' : isHistory ? 'HISTORY' : 'BOOKED';
+      if (!isHistory && dayStr === ci) status = 'CHECK_IN_TODAY';
+      else if (stillInHouse) status = 'OCCUPIED';
+
+      for (const room of booking.rooms || []) {
+        if (!room?.id) continue;
+        const key = String(room.id);
+        if (preferActive && occupiedByRoomId.has(key)) continue;
+        const guestName = String(booking.primary_guest_name || '').trim() || null;
+        const entry = {
+          room_id: room.id,
+          room_number: String(room.room_number || ''),
+          room_type_name: room.room_type_name || null,
+          label: guestName
+            ? `${room.room_number} · ${guestName}`
+            : `${room.room_number} Room`,
+          status,
+          booking_id: booking.id,
+          booking_number: booking.booking_number,
+          guest_name: guestName,
+          booking_status: booking.booking_status,
+        };
+        occupiedByRoomId.set(key, entry);
+        if (!isHistory) chips.push(entry);
+        else if (dayStr < todayStr) chips.push(entry);
+      }
+    };
+
+    // Active stays first, then checked-out history for past dates.
+    for (const booking of raw.bookings || []) placeStay(booking, { preferActive: true });
+    for (const booking of raw.history_bookings || []) placeStay(booking, { preferActive: true });
+
+    const dayRooms = [];
+    let booked = 0;
+    let available = 0;
+    let past = 0;
+    let cleaning = 0;
+    let maintenance = 0;
+    let checkIn = 0;
+    let checkOut = 0;
+    let occupied = 0;
+    const isPastDay = dayStr < todayStr;
+
+    for (const room of raw.rooms) {
+      const occ = occupiedByRoomId.get(String(room.id));
+      if (occ) {
+        dayRooms.push(occ);
+        if (occ.status === 'CHECK_IN_TODAY') checkIn += 1;
+        else if (occ.status === 'CHECK_OUT_TODAY') checkOut += 1;
+        else if (occ.status === 'OCCUPIED') occupied += 1;
+        else if (occ.status === 'HISTORY') booked += 1;
+        else booked += 1;
+        continue;
+      }
+
+      const st = String(room.status || '').toUpperCase();
+      let status = 'AVAILABLE';
+      if (st === 'MAINTENANCE' || st === 'OUT_OF_ORDER' || st === 'BLOCKED') {
+        status = 'MAINTENANCE';
+      } else if (dayStr === todayStr && st === 'CLEANING') {
+        status = 'CLEANING';
+      } else if (isPastDay) {
+        // Past dates with no stay history are closed — never mark them available.
+        status = 'PAST';
+      }
+
+      const freeEntry = {
+        room_id: room.id,
+        room_number: String(room.room_number || ''),
+        room_type_name: room.room_type_name || null,
+        label: `${room.room_number} Room`,
+        status,
+        booking_id: null,
+        booking_number: null,
+        guest_name: null,
+        booking_status: null,
+      };
+      dayRooms.push(freeEntry);
+
+      if (status === 'CLEANING') {
+        cleaning += 1;
+        // Keep month/week chip lists lean: cleaning chips only for today.
+        if (dayStr === todayStr) chips.push(freeEntry);
+      } else if (status === 'MAINTENANCE') {
+        maintenance += 1;
+      } else if (status === 'PAST') {
+        past += 1;
+      } else {
+        available += 1;
+      }
+    }
+
+    days[dayStr] = chips;
+    day_summaries[dayStr] = {
+      date: dayStr,
+      total: dayRooms.length,
+      booked: booked + checkIn + checkOut + occupied,
+      occupied,
+      available,
+      past,
+      cleaning,
+      maintenance,
+      check_in: checkIn,
+      check_out: checkOut,
+      is_past: isPastDay,
+      rooms: dayRooms,
+    };
+  }
+
+  const bookedCount = raw.rooms.filter((r) => {
+    const st = String(r.status || '').toUpperCase();
+    return st === 'OCCUPIED' || st === 'RESERVED';
+  }).length;
+  const availableCount = raw.rooms.filter((r) => String(r.status || '').toUpperCase() === 'AVAILABLE').length;
+  const cleaningCount = raw.rooms.filter((r) => String(r.status || '').toUpperCase() === 'CLEANING').length;
+
+  const roomIds = raw.rooms.map((r) => r.id);
+  const bookingIdsByRoom = await bookingModel.findCurrentBookingIdsByRoomIds(roomIds);
+
+  return {
+    year,
+    month,
+    start_date: raw.start_date,
+    end_date: raw.end_date,
+    days,
+    day_summaries,
+    rooms: raw.rooms.map((room) => ({
+      id: room.id,
+      room_number: String(room.room_number || ''),
+      status: String(room.status || 'AVAILABLE').toUpperCase(),
+      room_type_name: room.room_type_name || null,
+      custom_price_per_night: Number(room.custom_price_per_night) || 0,
+      current_booking_id: bookingIdsByRoom[room.id] ?? null,
+    })),
+    summary: {
+      date: todayStr,
+      total_rooms: raw.rooms.length,
+      booked: bookedCount,
+      available: availableCount,
+      cleaning: cleaningCount,
+    },
+  };
 };
 
 /**
@@ -1260,7 +1640,7 @@ const deleteBooking = async (id, reqUser = null) => {
     description: `Booking ${existing.booking_number} deleted.`,
   });
 
-  await notifyBookingUpdated(existing.id);
+  await notifyBookingUpdated(existing.id, { event: SOCKET_EVENTS.BOOKING_DELETED });
   return { id: existing.id };
 };
 
@@ -1270,6 +1650,7 @@ module.exports = {
   getBookings,
   getBookingById,
   getBookingDetails,
+  getBookingCalendar,
   updateBooking,
   checkOutBooking,
   updateBookingStatus,

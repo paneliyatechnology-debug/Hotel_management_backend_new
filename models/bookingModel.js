@@ -64,6 +64,7 @@ const formatBooking = async (row, relations = {}) => {
     payment_status: row.payment_status || 'PENDING',
     // Stay lifecycle. Kept separate from payment_status above.
     booking_status: row.booking_status || 'PENDING',
+    is_advance_booking: Boolean(row.is_advance_booking),
 
     signatures: signatureUrls.filter(Boolean),
     images: imageUrls.filter(Boolean),
@@ -130,8 +131,10 @@ const formatBookingListItem = (row, rooms = [], guests = []) => {
     booking_number: row.booking_number,
     primary_guest_name: row.primary_guest_name,
     guest_names: guestNames,
+    guests: linkedGuests,
     mobile_number: row.mobile_number,
     booking_status: row.booking_status,
+    is_advance_booking: Boolean(row.is_advance_booking),
     check_in_date: row.check_in_date || null,
     check_out_date: row.check_out_date || null,
     actual_check_in: row.actual_check_in || null,
@@ -330,9 +333,11 @@ const loadRoomsByBookingIds = async (bookingIds, client = db) => {
     .orderBy('booking_rooms.id', 'asc')
     .select(
       'booking_rooms.booking_id',
+      'booking_rooms.room_price',
       'rooms.id as id',
       'rooms.room_number',
       'rooms.floor',
+      'rooms.custom_price_per_night',
       'room_types.name as room_type_name'
     );
 
@@ -340,11 +345,18 @@ const loadRoomsByBookingIds = async (bookingIds, client = db) => {
   for (const row of rows) {
     if (!row.id) continue;
     if (!map[row.booking_id]) map[row.booking_id] = [];
+    // Prefer snapshotted booking_rooms.room_price so later rate changes do not rewrite history.
+    const liveNightly = Number(row.custom_price_per_night) || 0;
+    const snapshotted = Number(row.room_price);
+    const nightly =
+      Number.isFinite(snapshotted) && snapshotted > 0 ? snapshotted : liveNightly;
     map[row.booking_id].push({
       id: row.id,
       room_number: row.room_number,
       floor: row.floor,
       room_type_name: row.room_type_name || null,
+      custom_price_per_night: liveNightly,
+      room_price: nightly,
     });
   }
   return map;
@@ -356,16 +368,31 @@ const loadRoomsByBookingIds = async (bookingIds, client = db) => {
  * @param {number|string} bookingId
  * @param {number[]} roomIds
  * @param {import('knex').Knex} client
+ * @param {Record<number, number>|Map<number, number>|Array<{ room_id: number, room_price: number }>} [roomPrices]
  */
-const replaceBookingRooms = async (bookingId, roomIds, client) => {
+const replaceBookingRooms = async (bookingId, roomIds, client, roomPrices = null) => {
   await client('booking_rooms').where({ booking_id: bookingId }).delete();
   if (!roomIds.length) return;
+
+  const priceLookup = new Map();
+  if (roomPrices instanceof Map) {
+    roomPrices.forEach((value, key) => priceLookup.set(Number(key), Number(value) || 0));
+  } else if (Array.isArray(roomPrices)) {
+    roomPrices.forEach((item) => {
+      if (item?.room_id != null) priceLookup.set(Number(item.room_id), Number(item.room_price) || 0);
+    });
+  } else if (roomPrices && typeof roomPrices === 'object') {
+    Object.entries(roomPrices).forEach(([key, value]) => {
+      priceLookup.set(Number(key), Number(value) || 0);
+    });
+  }
 
   const now = new Date();
   await client('booking_rooms').insert(
     roomIds.map((roomId) => ({
       booking_id: bookingId,
       room_id: roomId,
+      room_price: priceLookup.has(Number(roomId)) ? priceLookup.get(Number(roomId)) : 0,
       created_at: now,
       updated_at: now,
     }))
@@ -385,7 +412,7 @@ const loadGuestsByBookingIds = async (bookingIds, client = db) => {
     .whereIn('booking_id', bookingIds)
     .orderBy('display_order', 'asc')
     .orderBy('id', 'asc')
-    .select('id', 'booking_id', 'name', 'display_order');
+    .select('id', 'booking_id', 'name', 'mobile', 'display_order');
 
   const map = {};
   rows.forEach((row) => {
@@ -393,6 +420,7 @@ const loadGuestsByBookingIds = async (bookingIds, client = db) => {
     map[row.booking_id].push({
       id: row.id,
       name: row.name,
+      mobile: row.mobile || null,
       display_order: Number(row.display_order) || 1,
     });
   });
@@ -400,23 +428,33 @@ const loadGuestsByBookingIds = async (bookingIds, client = db) => {
 };
 
 /**
- * Replace every guest name on a booking.
+ * Replace every accompanying guest on a booking.
+ * Accepts string names or { name, mobile } objects.
  * @param {number|string} bookingId
- * @param {string[]} guestNames
+ * @param {Array<string|{name?: string, mobile?: string}>} guests
  * @param {import('knex').Knex} client
  */
-const replaceBookingGuests = async (bookingId, guestNames, client) => {
+const replaceBookingGuests = async (bookingId, guests, client) => {
   await client('booking_guests').where({ booking_id: bookingId }).delete();
-  const names = (guestNames || [])
-    .map((name) => String(name || '').trim())
+  const rows = (guests || [])
+    .map((item) => {
+      if (item && typeof item === 'object') {
+        const name = String(item.name || '').trim();
+        const mobile = String(item.mobile || item.mobile_number || item.phone || '').trim() || null;
+        return name ? { name, mobile } : null;
+      }
+      const name = String(item || '').trim();
+      return name ? { name, mobile: null } : null;
+    })
     .filter(Boolean);
-  if (!names.length) return;
+  if (!rows.length) return;
 
   const now = new Date();
   await client('booking_guests').insert(
-    names.map((name, index) => ({
+    rows.map((guest, index) => ({
       booking_id: bookingId,
-      name,
+      name: guest.name,
+      mobile: guest.mobile,
       display_order: index + 1,
       created_at: now,
       updated_at: now,
@@ -442,19 +480,25 @@ const whereBookingIncludesRoom = (qb, roomId) => {
 
 /**
  * Stays that still block a room: not deleted, not checked out, and not cancelled or no-show.
+ * Occupied nights are half-open [check_in, check_out): checkout day is free for the next guest.
+ * Compare as YYYY-MM-DD strings so timezone Date objects cannot shift the calendar day.
  * @param {import('knex').Knex.QueryBuilder} query
- * @param {Date} inDate
- * @param {Date} outDate
+ * @param {Date|string} inDate
+ * @param {Date|string} outDate
  * @param {number|string|null} excludeBookingId
  * @returns {import('knex').Knex.QueryBuilder}
  */
 const whereStayBlocksDates = (query, inDate, outDate, excludeBookingId) => {
+  const { toSqlDate } = require('../utils/dateRange');
+  const inYmd = toSqlDate(inDate);
+  const outYmd = toSqlDate(outDate);
   query
     .whereNull('bookings.deleted_at')
     .whereNull('bookings.actual_check_out')
     .whereNotIn('bookings.booking_status', NON_BLOCKING_BOOKING_STATUSES)
-    .where('bookings.check_in_date', '<', outDate)
-    .where('bookings.check_out_date', '>', inDate);
+    // existing_check_in < requested_check_out AND existing_check_out > requested_check_in
+    .where('bookings.check_in_date', '<', outYmd)
+    .where('bookings.check_out_date', '>', inYmd);
   if (excludeBookingId) query.whereNot('bookings.id', Number(excludeBookingId));
   return query;
 };
@@ -552,8 +596,9 @@ const checkRoomsOverlaps = async (
   const ids = [...new Set(roomIds.map((roomId) => Number(roomId)).filter((roomId) => roomId > 0))];
   if (!ids.length) return [];
 
-  const inDate = new Date(checkInDate);
-  const outDate = new Date(checkOutDate);
+  // Keep YYYY-MM-DD (via whereStayBlocksDates / toSqlDate) — do not pass raw Date timestamps.
+  const inDate = checkInDate;
+  const outDate = checkOutDate;
 
   const primary = whereStayBlocksDates(client('bookings'), inDate, outDate, excludeBookingId)
     .whereIn('bookings.room_id', ids)
@@ -900,6 +945,7 @@ const createBooking = async (bookingData, relations = {}, client = db) => {
       images: _clientImages,
       signatures: _clientSignatures,
       booking_number: _clientBookingNumber,
+      room_prices: roomPrices,
       ...bookingColumns
     } = bookingData;
 
@@ -917,7 +963,7 @@ const createBooking = async (bookingData, relations = {}, client = db) => {
     const [bookingId] = await trx('bookings').insert(insertPayload);
 
     if (roomIds.length > 0) {
-      await replaceBookingRooms(bookingId, roomIds, trx);
+      await replaceBookingRooms(bookingId, roomIds, trx, roomPrices);
     }
 
     if (guestNames && guestNames.length > 0) {
@@ -1042,6 +1088,7 @@ const updateBooking = async (id, updateData, relations = {}, client = db) => {
       secondary_guest_name: _secondaryGuestName,
       images: _clientImages,
       signatures: _clientSignatures,
+      room_prices: roomPrices,
       ...columnUpdates
     } = updateData;
 
@@ -1057,7 +1104,7 @@ const updateBooking = async (id, updateData, relations = {}, client = db) => {
     await trx('bookings').where({ id }).update(payload);
 
     if (roomIds && roomIds.length > 0) {
-      await replaceBookingRooms(id, roomIds, trx);
+      await replaceBookingRooms(id, roomIds, trx, roomPrices);
     }
 
     if (guestNames !== null && guestNames !== undefined) {
@@ -1126,6 +1173,106 @@ const softDeleteBooking = async (id, client = db) => {
   return { id: Number(id), is_deleted: true, deleted_at: now };
 };
 
+/**
+ * Month calendar data: rooms + overlapping open bookings for a hotel month.
+ * Used by GET /bookings/calendar — keeps the response lean for the admin month grid.
+ * @param {number} hotelId
+ * @param {number} year
+ * @param {number} month - 1-12
+ * @param {import('knex').Knex} [client=db]
+ */
+const findCalendarMonthData = async (hotelId, year, month, client = db) => {
+  const y = Number(year);
+  const m = Number(month);
+  const start = new Date(Date.UTC(y, m - 1, 1));
+  const end = new Date(Date.UTC(y, m, 0, 23, 59, 59, 999));
+  const startStr = start.toISOString().slice(0, 10);
+  const endStr = end.toISOString().slice(0, 10);
+
+  const rooms = await client('rooms')
+    .leftJoin('room_types', 'rooms.room_type_id', 'room_types.id')
+    .where('rooms.hotel_id', hotelId)
+    .whereNull('rooms.deleted_at')
+    .orderBy('rooms.room_number', 'asc')
+    .select(
+      'rooms.id',
+      'rooms.room_number',
+      'rooms.status',
+      'rooms.cleaning_started_at',
+      'room_types.name as room_type_name',
+      'rooms.custom_price_per_night'
+    );
+
+  // Open stays for occupancy + checked-out stays for past-day guest history
+  const bookingRows = await client('bookings')
+    .where('bookings.hotel_id', hotelId)
+    .whereNull('bookings.deleted_at')
+    .whereNotIn('bookings.booking_status', ['CANCELLED', 'NO_SHOW'])
+    // Month intersection with exclusive checkout: stay touches month iff check_in <= monthEnd && check_out > monthStart
+    .andWhere('bookings.check_in_date', '<=', endStr)
+    .andWhere('bookings.check_out_date', '>', startStr)
+    .select(
+      'bookings.id',
+      'bookings.booking_number',
+      'bookings.primary_guest_name',
+      'bookings.booking_status',
+      'bookings.check_in_date',
+      'bookings.check_out_date',
+      'bookings.room_id'
+    );
+
+  const bookingIds = bookingRows.map((b) => b.id);
+  const roomsByBooking = await loadRoomsByBookingIds(bookingIds, client);
+  const roomsById = new Map(rooms.map((room) => [String(room.id), room]));
+
+  const mapBooking = (b) => {
+    let linked = roomsByBooking[b.id] || [];
+    // Fallback for older rows that only stored bookings.room_id
+    if ((!linked || linked.length === 0) && b.room_id) {
+      const fallback = roomsById.get(String(b.room_id));
+      if (fallback) {
+        linked = [
+          {
+            id: fallback.id,
+            room_number: fallback.room_number,
+            room_type_name: fallback.room_type_name || null,
+            custom_price_per_night: Number(fallback.custom_price_per_night) || 0,
+          },
+        ];
+      }
+    }
+    return {
+      id: b.id,
+      booking_number: b.booking_number,
+      primary_guest_name: b.primary_guest_name,
+      booking_status: b.booking_status,
+      check_in_date: b.check_in_date,
+      check_out_date: b.check_out_date,
+      room_id: b.room_id,
+      rooms: linked,
+    };
+  };
+
+  const openBookings = [];
+  const historyBookings = [];
+  for (const row of bookingRows) {
+    const mapped = mapBooking(row);
+    if (String(row.booking_status || '').toUpperCase() === 'CHECKED_OUT') {
+      historyBookings.push(mapped);
+    } else if (!NON_BLOCKING_BOOKING_STATUSES.includes(String(row.booking_status || '').toUpperCase())) {
+      openBookings.push(mapped);
+    }
+  }
+
+  return {
+    start_date: startStr,
+    end_date: endStr,
+    rooms,
+    bookings: openBookings,
+    history_bookings: historyBookings,
+  };
+};
+
 module.exports = {
   formatBooking,
   buildHotelCode,
@@ -1137,6 +1284,7 @@ module.exports = {
   findBookingById,
   findBookingForWrite,
   findBookings,
+  findCalendarMonthData,
   createBooking,
   updateBooking,
   saveBookingColumns,

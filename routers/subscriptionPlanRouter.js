@@ -13,7 +13,14 @@ const {
   purchasePlanValidator,
 } = require('../middleware/subscriptionPlanValidator');
 const { validate } = require('../middleware/validation');
-const { authenticateUser, attachUserIfPresent, allowExpiredPlan, requireRole } = require('../middleware/auth');
+const {
+  authenticateUser,
+  attachUserIfPresent,
+  allowExpiredPlan,
+  requireRole,
+  requireHotelStaff,
+  authorizePermission,
+} = require('../middleware/auth');
 const { ROLE_CODES } = require('../constants');
 
 const router = express.Router();
@@ -37,7 +44,8 @@ router.post(
   '/:id/purchase',
   allowExpiredPlan,
   authenticateUser,
-  requireRole(ROLE_CODES.HOTEL_ADMIN),
+  requireHotelStaff(),
+  authorizePermission('subscriptions.view', 'billing.view', 'settings.update'),
   purchasePlanValidator,
   validate,
   subscriptionPlanController.purchasePlan

@@ -210,6 +210,52 @@ const hotelSettingsRules = () => [
       parseListInput(val, 'policies');
       return true;
     }),
+
+  body('tax_inclusive')
+    .optional()
+    .custom((val) => {
+      if (['true', 'false', true, false, 1, 0, '1', '0'].includes(val)) return true;
+      throw new Error('tax_inclusive must be a boolean (true or false).');
+    }),
+
+  body('bookings_closed')
+    .optional()
+    .custom((val) => {
+      if (['true', 'false', true, false, 1, 0, '1', '0'].includes(val)) return true;
+      throw new Error('bookings_closed must be a boolean (true or false).');
+    }),
+
+  body('advance_payment_options')
+    .optional({ checkFalsy: true })
+    .custom((val) => {
+      let list = val;
+      if (typeof val === 'string') {
+        try {
+          list = JSON.parse(val);
+        } catch {
+          list = String(val).split(',').map((item) => item.trim());
+        }
+      }
+      if (!Array.isArray(list)) {
+        throw new Error('advance_payment_options must be an array of percentages.');
+      }
+      const ok = list.every((n) => {
+        const num = Number(n);
+        return Number.isFinite(num) && num > 0 && num <= 100;
+      });
+      if (!ok) throw new Error('advance_payment_options must contain values between 1 and 100.');
+      return true;
+    }),
+
+  body('razorpay_fee_percent')
+    .optional({ checkFalsy: true })
+    .isFloat({ min: 0, max: 100 })
+    .withMessage('razorpay_fee_percent must be a number between 0 and 100.'),
+
+  body('platform_fee_percent')
+    .optional({ checkFalsy: true })
+    .isFloat({ min: 0, max: 100 })
+    .withMessage('platform_fee_percent must be a number between 0 and 100.'),
 ];
 
 // ==========================================

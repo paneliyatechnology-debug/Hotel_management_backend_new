@@ -13,7 +13,7 @@ const {
   updateHotelActiveStatusValidator,
 } = require('../middleware/hotelValidator');
 const { validate } = require('../middleware/validation');
-const { authenticateUser, requireRole } = require('../middleware/auth');
+const { authenticateUser, requireRole, requireHotelStaff, authorizePermission } = require('../middleware/auth');
 const { uploadRoomImages } = require('../middleware/upload');
 const { ROLE_CODES } = require('../constants');
 
@@ -45,7 +45,8 @@ router.post('/register', uploadRoomImages, registerHotelValidator, validate, hot
 router.put(
   '/me',
   authenticateUser,
-  requireRole(ROLE_CODES.HOTEL_ADMIN),
+  requireHotelStaff(),
+  authorizePermission('hotel_info.view', 'settings.update', 'settings.view'),
   uploadRoomImages,
   updateOwnHotelValidator,
   validate,

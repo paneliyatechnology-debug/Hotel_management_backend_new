@@ -32,7 +32,20 @@ const getDashboardSummary = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/v1/dashboard/revenue-trend
+ */
+const getRevenueTrend = async (req, res, next) => {
+  try {
+    const { message, data } = await dashboardService.getRevenueTrend(req.query, req.user);
+    return success(res, message, data, HTTP_STATUS.OK);
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getDashboard,
   getDashboardSummary,
+  getRevenueTrend,
 };

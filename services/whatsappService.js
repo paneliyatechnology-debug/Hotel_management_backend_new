@@ -280,11 +280,210 @@ const sendBookingConfirmation = async (job) => {
   return { success: true, messageId };
 };
 
+/**
+ * Build a payment-due reminder job for a booking with outstanding balance.
+ * @param {number|string} bookingId
+ * @param {Object} reqUser
+ * @returns {Promise<Object|null>}
+ */
+const buildPaymentReminder = async (bookingId, reqUser) => {
+  const config = readConfig();
+  if (config.enabledFlag === 'false' || config.enabledFlag === '0') {
+    console.log(`[WhatsApp] Skipped payment reminder for booking ${bookingId}. WHATSAPP_ENABLED is off.`);
+    return null;
+  }
+
+  const booking = await bookingService.getBookingById(bookingId, reqUser, { includeMedia: false });
+  const paymentStatus = String(booking.payment_status || '').toUpperCase();
+  const dueAmount = Number(booking.due_amount || 0);
+  if (dueAmount <= 0 || !['PENDING', 'PARTIALLY_PAID'].includes(paymentStatus)) {
+    return null;
+  }
+
+  const to = normalizeWhatsAppNumber(booking.mobile_number, config.defaultCountryCode);
+  if (!to) {
+    console.warn(
+      `[WhatsApp] Skipped payment reminder for booking ${booking.booking_number || bookingId}. ` +
+      `mobile_number is not sendable (${maskPhone(booking.mobile_number)}).`
+    );
+    return null;
+  }
+
+  // Owner contact lives on users (via hotels.owner_id), not on hotels columns.
+  const hotelRow = await db('hotels')
+    .leftJoin('users', 'hotels.owner_id', 'users.id')
+    .where('hotels.id', booking.hotel_id)
+    .first(
+      'hotels.currency',
+      'hotels.name',
+      'hotels.address',
+      'users.phone as owner_phone',
+      'users.email as owner_email'
+    );
+  const currency = String(hotelRow?.currency || booking.hotel?.currency || 'INR').trim() || 'INR';
+  const hotelName = booking.hotel?.name || hotelRow?.name || 'Hotel';
+  const hotelPhone = String(hotelRow?.owner_phone || booking.hotel?.owner_phone || '').trim();
+  const hotelEmail = String(hotelRow?.owner_email || booking.hotel?.owner_email || '').trim();
+  const hotelAddress = String(hotelRow?.address || booking.hotel?.address || '').trim();
+
+  const money = (value) =>
+    `${currency} ${Number(value || 0).toLocaleString('en-IN', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+
+  const totalAmount = Number(booking.total_amount || 0);
+  const paidAmount = Number(booking.paid_amount || 0);
+  const dueLabel = money(dueAmount);
+  const guestName = String(booking.primary_guest_name || 'Guest').trim() || 'Guest';
+  const bookingNumber = booking.booking_number || String(booking.id);
+  const rooms = formatRoomDetails(booking.rooms);
+  const checkIn = formatStayDate(booking.check_in_date);
+  const checkOut = formatStayDate(booking.check_out_date);
+  const nights = Number(booking.number_of_nights) > 0
+    ? Number(booking.number_of_nights)
+    : null;
+  const paymentStatusLabel =
+    paymentStatus === 'PARTIALLY_PAID' ? 'Partially Paid' : 'Pending';
+
+  const lines = [
+    `Dear ${guestName},`,
+    '',
+    `Greetings from *${hotelName}*.`,
+    '',
+    'This is a polite reminder regarding the outstanding balance on your booking.',
+    '',
+    '*Booking Details*',
+    `• Booking No.: ${bookingNumber}`,
+    `• Guest: ${guestName}`,
+    `• Room: ${rooms}`,
+    `• Check-in: ${checkIn}`,
+    `• Check-out: ${checkOut}`,
+  ];
+
+  if (nights) {
+    lines.push(`• Nights: ${nights}`);
+  }
+
+  lines.push(
+    '',
+    '*Payment Summary*',
+    `• Total Amount: ${money(totalAmount)}`,
+    `• Amount Paid: ${money(paidAmount)}`,
+    `• Outstanding Balance: *${dueLabel}*`,
+    `• Payment Status: ${paymentStatusLabel}`,
+    '',
+    'Kindly clear the outstanding dues at your earliest convenience to avoid any inconvenience at checkout.',
+    '',
+    'You may settle the payment at the front desk or contact us for assistance with online payment options.',
+  );
+
+  if (hotelPhone || hotelEmail || hotelAddress) {
+    lines.push('', '*Hotel Contact*');
+    if (hotelPhone) lines.push(`• Phone: ${hotelPhone}`);
+    if (hotelEmail) lines.push(`• Email: ${hotelEmail}`);
+    if (hotelAddress) lines.push(`• Address: ${hotelAddress}`);
+  }
+
+  lines.push('', 'Thank you for choosing us. We look forward to serving you.', '', `Warm regards,`, `*${hotelName}*`);
+
+  const message = lines.join('\n');
+
+  return {
+    type: 'PAYMENT_REMINDER',
+    hotelId: Number(booking.hotel_id),
+    bookingId: Number(booking.id),
+    bookingNumber,
+    to,
+    message,
+    dueAmount,
+    paymentStatus,
+    guestName,
+    parameters: [
+      guestName,
+      hotelName,
+      bookingNumber,
+      rooms,
+      checkIn,
+      checkOut,
+      dueLabel,
+    ].map(sanitizeTemplateParameter),
+    createdAt: new Date().toISOString(),
+  };
+};
+
+/**
+ * Send a free-form text payment reminder (or simulate when credentials are missing).
+ * @param {Object} job
+ * @returns {Promise<Object>}
+ */
+const sendPaymentReminder = async (job) => {
+  const config = readConfig();
+  const to = normalizeWhatsAppNumber(job.to, config.defaultCountryCode);
+  const bookingLabel = job.bookingNumber || job.bookingId;
+  const body = String(job.message || '').trim();
+
+  if (!to || !body) {
+    console.error(`[WhatsApp] Payment reminder for booking ${bookingLabel} is missing number or message.`);
+    return { success: false, permanent: true };
+  }
+
+  if (process.env.NODE_ENV === 'test' || !isDeliveryEnabled(config)) {
+    console.log(
+      `[WhatsApp] Simulated payment reminder for booking ${bookingLabel} hotel ${job.hotelId} to ${maskPhone(to)}.`
+    );
+    return { success: true, simulated: true };
+  }
+
+  const url = `https://graph.facebook.com/${config.graphVersion}/${config.phoneNumberId}/messages`;
+  let response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.token}`,
+        'Content-Type': 'application/json',
+      },
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        recipient_type: 'individual',
+        to,
+        type: 'text',
+        text: { preview_url: false, body },
+      }),
+    });
+  } catch (err) {
+    throw new WhatsAppSendError(`WhatsApp request failed: ${err.message}`, { retryable: true });
+  }
+
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const graphError = data.error || {};
+    const code = Number(graphError.code) || null;
+    const permanent = code !== null && PERMANENT_ERROR_CODES.has(code) && response.status !== 429 && response.status < 500;
+    const detail = graphError.message || `HTTP ${response.status}`;
+    throw new WhatsAppSendError(`WhatsApp Cloud API error (${response.status}): ${detail}`, {
+      retryable: !permanent,
+      statusCode: response.status,
+    });
+  }
+
+  const messageId = data.messages && data.messages[0] ? data.messages[0].id : null;
+  console.log(
+    `[WhatsApp] Payment reminder sent for booking ${bookingLabel} hotel ${job.hotelId} to ${maskPhone(to)} ` +
+    `(message ${messageId || 'unknown'}).`
+  );
+  return { success: true, messageId };
+};
+
 module.exports = {
   maskPhone,
   normalizeWhatsAppNumber,
   sanitizeTemplateParameter,
   buildBookingConfirmation,
   sendBookingConfirmation,
+  buildPaymentReminder,
+  sendPaymentReminder,
   WhatsAppSendError,
 };

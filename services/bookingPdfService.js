@@ -701,7 +701,64 @@ const toPdfLaunchError = (err) => {
 const mergeBrowserArgs = (primary = [], extra = []) => [...new Set([...primary, ...extra])];
 
 /**
- * Windows/macOS: full Puppeteer (downloads Chrome locally).
+ * Prefer an existing Chrome/Chromium binary. Puppeteer's default cache path can point at a
+ * sandbox/temp folder that is gone after the download, which breaks PDF export on Windows.
+ * @param {string} preferred
+ * @returns {string}
+ */
+const resolvePdfChromePath = (preferred = '') => {
+  const candidates = [];
+  if (preferred) candidates.push(preferred);
+
+  try {
+    if (typeof puppeteer.executablePath === 'function') {
+      candidates.push(puppeteer.executablePath());
+    }
+  } catch (_) {
+    // Ignore — fall through to known install locations.
+  }
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const programFiles = process.env.PROGRAMFILES || 'C:\\Program Files';
+    const programFilesX86 = process.env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    const home = process.env.USERPROFILE || '';
+
+    candidates.push(
+      path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe')
+    );
+
+    const puppeteerCache = path.join(home, '.cache', 'puppeteer', 'chrome');
+    if (fs.existsSync(puppeteerCache)) {
+      const versions = fs
+        .readdirSync(puppeteerCache)
+        .filter((name) => name.startsWith('win64-'))
+        .sort()
+        .reverse();
+      versions.forEach((version) => {
+        candidates.push(path.join(puppeteerCache, version, 'chrome-win64', 'chrome.exe'));
+      });
+    }
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+    );
+  }
+
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) return candidate;
+  }
+  return '';
+};
+
+/**
+ * Windows/macOS: full Puppeteer (downloads Chrome locally), with fallback to system Chrome.
  * Linux (Railway): puppeteer-core + @sparticuz/chromium 148 (aligned with Puppeteer 24.43).
  * Optional override: PUPPETEER_EXECUTABLE_PATH or CHROME_PATH.
  * @returns {Promise<import('puppeteer').Browser>}
@@ -710,10 +767,11 @@ const launchPdfBrowser = async () => {
   const executablePathOverride = process.env.PUPPETEER_EXECUTABLE_PATH || process.env.CHROME_PATH || '';
 
   if (process.platform !== 'linux') {
+    const executablePath = resolvePdfChromePath(executablePathOverride);
     return puppeteer.launch({
       headless: true,
       args: PDF_BROWSER_ARGS,
-      ...(executablePathOverride ? { executablePath: executablePathOverride } : {}),
+      ...(executablePath ? { executablePath } : {}),
     });
   }
 

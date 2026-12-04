@@ -15,6 +15,12 @@ const dashboardRouter = require('./dashboardRouter');
 const reportRouter = require('./reportRouter');
 const transactionRouter = require('./transactionRouter');
 const paymentMethodRouter = require('./paymentMethodRouter');
+const demoVideoRouter = require('./demoVideoRouter');
+const roleRouter = require('./roleRouter');
+const guestCommunicationRouter = require('./guestCommunicationRouter');
+const restaurantRouter = require('./restaurantRouter');
+const inventoryRouter = require('./inventoryRouter');
+const channelManagerRouter = require('./channelManagerRouter');
 
 const router = express.Router();
 
@@ -38,5 +44,11 @@ router.use('/dashboard', dashboardRouter);
 router.use('/reports', reportRouter);
 router.use('/transactions', transactionRouter);
 router.use('/payment-methods', paymentMethodRouter);
+router.use('/demo-videos', demoVideoRouter);
+router.use('/roles', roleRouter);
+router.use('/guest-communications', guestCommunicationRouter);
+router.use('/restaurant', restaurantRouter);
+router.use('/inventory', inventoryRouter);
+router.use('/channel-manager', channelManagerRouter);
 
 module.exports = router;

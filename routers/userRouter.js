@@ -1,12 +1,5 @@
 /**
- * User Management Router.
- * Mounts endpoints for User Management:
- * 1. POST /api/v1/users – Create a user with validation and secure password hashing.
- * 2. GET /api/v1/users – List users with pagination, sorting, search, and filters.
- * 3. GET /api/v1/users/:id – Get a single user by ID.
- * 4. PUT /api/v1/users/:id – Update user details according to permissions.
- * 5. PATCH /api/v1/users/:id/account-status – Set is_active and is_disabled.
- * 6. DELETE /api/v1/users/:id – Soft-delete a user by ID.
+ * User Management Router — permission-gated (staff.*).
  */
 const express = require('express');
 const userController = require('../controllers/userController');
@@ -19,82 +12,56 @@ const {
   updateAccountStatusValidator,
 } = require('../middleware/userValidator');
 const { validate } = require('../middleware/validation');
-const { authenticateUser, requireRole } = require('../middleware/auth');
-const { ROLE_CODES } = require('../constants');
+const { authenticateUser, requireHotelStaff, authorizePermission } = require('../middleware/auth');
 
 const router = express.Router();
 
-// ==========================================
-// Authentication & RBAC Guard
-// ==========================================
 router.use(authenticateUser);
-router.use(requireRole(ROLE_CODES.HOTEL_ADMIN));
+router.use(requireHotelStaff());
 
-// ==========================================
-// User Management Endpoints
-// ==========================================
-
-/**
- * POST /api/v1/users
- * Create a new user
- */
 router.post(
   '/',
+  authorizePermission('staff.create'),
   createUserValidator,
   validate,
   userController.createUser
 );
 
-/**
- * GET /api/v1/users
- * List users with pagination, sorting, search, and filters
- */
 router.get(
   '/',
+  authorizePermission('staff.view'),
   getUsersQueryValidator,
   validate,
   userController.getUsers
 );
 
-/**
- * GET /api/v1/users/:id
- * Get single user by ID
- */
 router.get(
   '/:id',
+  authorizePermission('staff.view'),
   getUserByIdValidator,
   validate,
   userController.getUserById
 );
 
-/**
- * PUT /api/v1/users/:id
- * Update user details
- */
 router.put(
   '/:id',
+  authorizePermission('staff.update'),
   updateUserValidator,
   validate,
   userController.updateUser
 );
 
-/**
- * PATCH /api/v1/users/:id/account-status
- * Enable, deactivate, or disable a user
- */
 router.patch(
   '/:id/account-status',
+  authorizePermission('staff.update'),
   updateAccountStatusValidator,
   validate,
   userController.updateAccountStatus
 );
 
-/**
- * DELETE /api/v1/users/:id
- * Soft-delete a user
- */
 router.delete(
   '/:id',
+  authorizePermission('staff.delete'),
   deleteUserValidator,
   validate,
   userController.deleteUser

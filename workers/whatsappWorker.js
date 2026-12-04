@@ -1,23 +1,31 @@
 /**
  * WhatsApp queue worker.
- * Sends the booking template. A permanent Cloud API rejection is logged once and not retried.
+ * Sends booking confirmations and payment reminders. Permanent Cloud API rejections are not retried.
  */
-const { sendBookingConfirmation, maskPhone } = require('../services/whatsappService');
+const {
+  sendBookingConfirmation,
+  sendPaymentReminder,
+  maskPhone,
+} = require('../services/whatsappService');
 
 const WHATSAPP_QUEUE_NAME = 'whatsapp_queue';
 
 /**
- * Process one confirmation job.
+ * Process one WhatsApp job.
  * @param {Object} job
  * @returns {Promise<Object|null>}
  */
 const processWhatsAppJob = async (job) => {
+  const type = String(job?.type || 'BOOKING_CONFIRMATION').toUpperCase();
   console.log(
-    `[WhatsAppWorker] Processing booking ${job.bookingNumber || job.bookingId} ` +
+    `[WhatsAppWorker] Processing ${type} for booking ${job.bookingNumber || job.bookingId} ` +
     `hotel ${job.hotelId} to ${maskPhone(job.to)}`
   );
 
   try {
+    if (type === 'PAYMENT_REMINDER' || type === 'GUEST_MESSAGE') {
+      return await sendPaymentReminder(job);
+    }
     return await sendBookingConfirmation(job);
   } catch (err) {
     if (err.retryable === false) {

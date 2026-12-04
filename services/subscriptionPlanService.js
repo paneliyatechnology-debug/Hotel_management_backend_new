@@ -8,7 +8,7 @@ const auditService = require('./auditService');
 const db = require('../database/knex');
 const { AppError } = require('../utils/response');
 const { resolveHotelId } = require('../utils/hotelScope');
-const { scheduleHotelDashboard } = require('../sockets/roomSocket');
+const { scheduleHotelDashboard, publishHotelEvent, SOCKET_EVENTS } = require('../sockets/roomSocket');
 const { HTTP_STATUS, AUDIT_ACTIONS, AUDIT_ENTITIES, ROLE_CODES } = require('../constants');
 
 /**
@@ -628,7 +628,12 @@ const purchasePlan = async (planId, payload = {}, reqUser) => {
     },
   });
 
-  scheduleHotelDashboard(hotelId);
+  publishHotelEvent(hotelId, SOCKET_EVENTS.SUBSCRIPTION_UPDATED, {
+    hotel_id: hotelId,
+    plan_id: plan.id,
+    plan_code: plan.code,
+    purchase_id: purchase.id,
+  }, { refreshDashboard: true });
   return {
     ...purchase,
     plan: {

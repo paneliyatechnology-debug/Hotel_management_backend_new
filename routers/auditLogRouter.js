@@ -1,8 +1,5 @@
 /**
- * Audit Log Router.
- * Read-only endpoints. The audit trail cannot be created, changed, or deleted through the API.
- * 1. GET /api/v1/audit-logs – List audit logs with filters and pagination.
- * 2. GET /api/v1/audit-logs/:id – Get a single audit log by ID.
+ * Audit Log Router — permission-gated (reports.view | settings.view).
  */
 const express = require('express');
 const auditLogController = require('../controllers/auditLogController');
@@ -11,35 +8,24 @@ const {
   getAuditLogsQueryValidator,
 } = require('../middleware/auditLogValidator');
 const { validate } = require('../middleware/validation');
-const { authenticateUser, requireRole } = require('../middleware/auth');
-const { ROLE_CODES } = require('../constants');
+const { authenticateUser, requireHotelStaff, authorizePermission } = require('../middleware/auth');
 
 const router = express.Router();
 
-// ==========================================
-// Authentication & RBAC Guard
-// SUPER_ADMIN is always allowed. HOTEL_ADMIN is limited to their own hotel in the service.
-// ==========================================
 router.use(authenticateUser);
-router.use(requireRole(ROLE_CODES.HOTEL_ADMIN));
+router.use(requireHotelStaff());
 
-/**
- * GET /api/v1/audit-logs
- * List audit logs with filters and pagination
- */
 router.get(
   '/',
+  authorizePermission('reports.view', 'settings.view'),
   getAuditLogsQueryValidator,
   validate,
   auditLogController.getAuditLogs
 );
 
-/**
- * GET /api/v1/audit-logs/:id
- * Get single audit log by ID
- */
 router.get(
   '/:id',
+  authorizePermission('reports.view', 'settings.view'),
   getAuditLogByIdValidator,
   validate,
   auditLogController.getAuditLogById

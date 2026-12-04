@@ -15,18 +15,36 @@ const { buildPortalLinks } = require('../utils/frontendUrl');
 const { generateSecureTempPassword } = require('../utils/password');
 const { AppError } = require('../utils/response');
 const { HTTP_STATUS, ROLE_CODES, AUDIT_ACTIONS, AUDIT_ENTITIES } = require('../constants');
-const { scheduleHotelDashboard } = require('../sockets/roomSocket');
+const { scheduleHotelDashboard, publishHotelEvent, publishUserEvent, SOCKET_EVENTS } = require('../sockets/roomSocket');
 
-// Permitted staff roles that a HOTEL_ADMIN can manage
+// Default system staff codes (custom hotel roles are also allowed when present in `roles`)
 const STAFF_ROLES = [
   ROLE_CODES.RECEPTIONIST,
   ROLE_CODES.MANAGER,
   ROLE_CODES.HOUSEKEEPING,
   ROLE_CODES.ACCOUNTANT,
+  ROLE_CODES.RESTAURANT,
 ];
 
 // All valid system roles
 const ALL_ROLES = Object.values(ROLE_CODES);
+
+/**
+ * Role codes a hotel staff manager may assign (system staff + hotel custom roles).
+ * @param {number} hotelId
+ * @returns {Promise<string[]>}
+ */
+const getAssignableRoleCodes = async (hotelId) => {
+  try {
+    const roleModel = require('../models/roleModel');
+    const rows = await roleModel.listForHotel(hotelId, { includeSystem: true });
+    return rows
+      .map((r) => String(r.code || '').toUpperCase())
+      .filter((code) => code && code !== ROLE_CODES.SUPER_ADMIN && code !== ROLE_CODES.HOTEL_ADMIN);
+  } catch (_) {
+    return [...STAFF_ROLES];
+  }
+};
 
 /**
  * Format user record to strip password and maintain consistent snake_case
@@ -70,31 +88,31 @@ const createUser = async (payload, req_user) => {
   }
 
   const role = String(payload.role || '').toUpperCase();
-  if (!ALL_ROLES.includes(role)) {
-    throw new AppError(
-      `Invalid role '${payload.role}'. Must be one of: ${ALL_ROLES.join(', ')}.`,
-      HTTP_STATUS.BAD_REQUEST
-    );
-  }
 
   // Hotel staff are bound to the hotel on the caller's token.
   // Super Admin may assign a hotel because that account is not tied to one property.
   let hotel_id = req_user.role === ROLE_CODES.SUPER_ADMIN ? payload.hotel_id : req_user.hotel_id;
 
-  // RBAC checks
-  if (req_user.role === ROLE_CODES.HOTEL_ADMIN) {
-    // Hotel Admin cannot create SUPER_ADMIN or HOTEL_ADMIN
+  // RBAC checks — permission staff.create is enforced by middleware; validate assignable role codes
+  if (req_user.role !== ROLE_CODES.SUPER_ADMIN) {
+    // Cannot create SUPER_ADMIN or HOTEL_ADMIN
     if (role === ROLE_CODES.SUPER_ADMIN || role === ROLE_CODES.HOTEL_ADMIN) {
       throw new AppError(
-        'Hotel administrators are not permitted to create Super Admin or Hotel Admin accounts.',
+        'You are not permitted to create Super Admin or Hotel Admin accounts.',
         HTTP_STATUS.FORBIDDEN
       );
     }
 
-    // Must be a staff role
-    if (!STAFF_ROLES.includes(role)) {
+    const assignable = await getAssignableRoleCodes(hotel_id);
+    if (!assignable.includes(role) && !ALL_ROLES.includes(role)) {
       throw new AppError(
-        `Hotel administrators can only create staff roles: ${STAFF_ROLES.join(', ')}.`,
+        `Invalid role '${payload.role}'. Must be one of: ${assignable.join(', ') || STAFF_ROLES.join(', ')}.`,
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+    if (!assignable.includes(role)) {
+      throw new AppError(
+        `You can only assign roles: ${assignable.join(', ')}.`,
         HTTP_STATUS.FORBIDDEN
       );
     }
@@ -215,7 +233,13 @@ const createUser = async (payload, req_user) => {
     description: `User ${created_user.email} created with role ${created_user.role}.`,
   });
 
-  scheduleHotelDashboard(created_user.hotel_id);
+  publishHotelEvent(created_user.hotel_id, SOCKET_EVENTS.STAFF_CREATED, {
+    id: created_user.id,
+    name: created_user.name,
+    email: created_user.email,
+    role: created_user.role,
+    is_active: created_user.is_active,
+  }, { refreshDashboard: true });
   return { id: created_user.id };
 };
 
@@ -234,8 +258,12 @@ const getUsers = async (query = {}, req_user) => {
     is_disabled: query.is_disabled,
   };
 
-  // Hotel isolation. Hotel admins are scoped by the token hotel, not query hotel_id.
-  if (req_user.role === ROLE_CODES.HOTEL_ADMIN) {
+  // Hotel isolation. Permission staff.view is enforced by middleware.
+  if (req_user.role === ROLE_CODES.SUPER_ADMIN) {
+    if (query.hotel_id) {
+      filters.hotel_id = query.hotel_id;
+    }
+  } else {
     if (!req_user.hotel_id) {
       throw new AppError(
         'Your account is not associated with a hotel. hotel_id must come from the authenticated user token.',
@@ -243,15 +271,6 @@ const getUsers = async (query = {}, req_user) => {
       );
     }
     filters.hotel_id = req_user.hotel_id;
-  } else if (req_user.role === ROLE_CODES.SUPER_ADMIN) {
-    if (query.hotel_id) {
-      filters.hotel_id = query.hotel_id;
-    }
-  } else {
-    throw new AppError(
-      `Access denied. Role '${req_user.role}' is not authorized to list users.`,
-      HTTP_STATUS.FORBIDDEN
-    );
   }
 
   const pagination = {
@@ -368,46 +387,35 @@ const updateUser = async (id, payload, req_user) => {
     }
   }
 
-  // RBAC checks for HOTEL_ADMIN
-  if (req_user.role === ROLE_CODES.HOTEL_ADMIN) {
-    // Hotel Admin cannot edit users of other hotels
-    if (existing_user.hotel_id !== req_user.hotel_id) {
+  // Hotel-scoped managers (staff.update enforced by middleware)
+  if (req_user.role !== ROLE_CODES.SUPER_ADMIN) {
+    if (Number(existing_user.hotel_id) !== Number(req_user.hotel_id)) {
       throw new AppError(
         'Access denied. You do not have permission to modify this user.',
         HTTP_STATUS.FORBIDDEN
       );
     }
 
-    // Hotel Admin cannot modify SUPER_ADMIN or HOTEL_ADMIN accounts
     if (existing_user.role === ROLE_CODES.SUPER_ADMIN || existing_user.role === ROLE_CODES.HOTEL_ADMIN) {
       throw new AppError(
-        'Hotel administrators are not permitted to modify Super Admin or Hotel Admin accounts.',
+        'You are not permitted to modify Super Admin or Hotel Admin accounts.',
         HTTP_STATUS.FORBIDDEN
       );
     }
 
-    // Hotel Admin cannot assign SUPER_ADMIN or HOTEL_ADMIN role
     if (payload.role) {
       const target_role = payload.role.toUpperCase();
       if (target_role === ROLE_CODES.SUPER_ADMIN || target_role === ROLE_CODES.HOTEL_ADMIN) {
-        throw new AppError(
-          'Unauthorized role assignment. Hotel administrators can only manage staff roles.',
-          HTTP_STATUS.FORBIDDEN
-        );
+        throw new AppError('Unauthorized role assignment.', HTTP_STATUS.FORBIDDEN);
       }
-      if (!STAFF_ROLES.includes(target_role)) {
+      const assignable = await getAssignableRoleCodes(req_user.hotel_id);
+      if (!assignable.includes(target_role)) {
         throw new AppError(
-          `Hotel administrators can only assign staff roles: ${STAFF_ROLES.join(', ')}.`,
+          `You can only assign roles: ${assignable.join(', ')}.`,
           HTTP_STATUS.FORBIDDEN
         );
       }
     }
-
-  } else if (req_user.role !== ROLE_CODES.SUPER_ADMIN) {
-    throw new AppError(
-      `Access denied. Role '${req_user.role}' is not authorized to update users.`,
-      HTTP_STATUS.FORBIDDEN
-    );
   }
 
   // Validate email uniqueness if changing email (without trim)
@@ -452,8 +460,19 @@ const updateUser = async (id, payload, req_user) => {
     changes: auditService.diffChanges(existing_user, updates),
   });
 
-  scheduleHotelDashboard(existing_user.hotel_id);
+  publishHotelEvent(existing_user.hotel_id, SOCKET_EVENTS.STAFF_UPDATED, {
+    id: existing_user.id,
+    name: updates.name || existing_user.name,
+    email: updates.email || existing_user.email,
+    role: updates.role || existing_user.role,
+    is_active: updates.is_active !== undefined ? updates.is_active : existing_user.is_active,
+  }, { refreshDashboard: true });
   if (updates.hotel_id !== undefined) scheduleHotelDashboard(updates.hotel_id);
+  publishUserEvent(existing_user.id, SOCKET_EVENTS.STAFF_UPDATED, {
+    id: existing_user.id,
+    hotel_id: existing_user.hotel_id,
+    role: updates.role || existing_user.role,
+  });
   return { id: existing_user.id };
 };
 
@@ -523,7 +542,15 @@ const deleteUser = async (id, req_user) => {
     description: `User ${existing_user.email} deleted.`,
   });
 
-  scheduleHotelDashboard(existing_user.hotel_id);
+  publishHotelEvent(existing_user.hotel_id, SOCKET_EVENTS.STAFF_DELETED, {
+    id: existing_user.id,
+    email: existing_user.email,
+    role: existing_user.role,
+  }, { refreshDashboard: true });
+  publishUserEvent(existing_user.id, SOCKET_EVENTS.STAFF_DELETED, {
+    id: existing_user.id,
+    hotel_id: existing_user.hotel_id,
+  });
   return { id: existing_user.id };
 };
 
@@ -612,7 +639,19 @@ const updateAccountStatus = async (id, payload, req_user) => {
     changes: auditService.diffChanges(existing_user, updates),
   });
 
-  scheduleHotelDashboard(existing_user.hotel_id);
+  publishHotelEvent(existing_user.hotel_id, SOCKET_EVENTS.STAFF_STATUS_UPDATED, {
+    id: existing_user.id,
+    email: existing_user.email,
+    role: existing_user.role,
+    is_active: updates.is_active !== undefined ? updates.is_active : existing_user.is_active,
+    is_disabled: updates.is_disabled !== undefined ? updates.is_disabled : existing_user.is_disabled,
+  }, { refreshDashboard: true });
+  publishUserEvent(existing_user.id, SOCKET_EVENTS.STAFF_STATUS_UPDATED, {
+    id: existing_user.id,
+    hotel_id: existing_user.hotel_id,
+    is_active: updates.is_active !== undefined ? updates.is_active : existing_user.is_active,
+    is_disabled: updates.is_disabled !== undefined ? updates.is_disabled : existing_user.is_disabled,
+  });
   return { id: existing_user.id };
 };
 

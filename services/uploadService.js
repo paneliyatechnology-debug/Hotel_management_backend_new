@@ -15,6 +15,9 @@ const MEDIA_PREFIXES = [
   'rooms/',
   'room-types/',
   'hotels/logos/',
+  'hotels/documents/',
+  'demo-videos/',
+  'restaurant-menu/',
 ];
 
 /**

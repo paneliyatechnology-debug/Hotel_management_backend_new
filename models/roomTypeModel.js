@@ -49,6 +49,7 @@ const formatRoomType = (row, images = []) => {
     hotel_id: row.hotel_id,
     name: row.name,
     description: row.description || '',
+    base_price: Number(row.base_price) || 0,
     images: Array.isArray(images) ? images : [],
     deleted_at: row.deleted_at || null,
     created_at: row.created_at,
@@ -306,6 +307,7 @@ const createRoomType = async (data, imageRecords = [], trx) => {
       hotel_id: data.hotel_id,
       name: data.name.trim(),
       description: data.description ? data.description.trim() : '',
+      base_price: Number(data.base_price) >= 0 ? Number(data.base_price) : 0,
       deleted_at: null,
       created_at: now,
       updated_at: now,
@@ -353,6 +355,9 @@ const updateRoomType = async (id, updates, newImageRecords = [], trx) => {
     if (updates.name !== undefined) updateFields.name = updates.name.trim();
     if (updates.description !== undefined) updateFields.description = updates.description.trim();
     if (updates.hotel_id !== undefined) updateFields.hotel_id = updates.hotel_id;
+    if (updates.base_price !== undefined) {
+      updateFields.base_price = Number(updates.base_price) >= 0 ? Number(updates.base_price) : 0;
+    }
 
     await client('room_types').where({ id }).update(updateFields);
 
@@ -418,6 +423,71 @@ const softDeleteRoomType = async (id, trx) => {
   return formatRoomType(row, images);
 };
 
+/**
+ * Daily price overrides for a room type between two dates (inclusive).
+ * @param {number|string} roomTypeId
+ * @param {string} startDate YYYY-MM-DD
+ * @param {string} endDate YYYY-MM-DD
+ * @param {import('knex').Knex} [client=db]
+ * @returns {Promise<Array<{ price_date: string, price: number, id: number }>>}
+ */
+const findDailyPricesInRange = async (roomTypeId, startDate, endDate, client = db) => {
+  const { toSqlDate } = require('../utils/dateRange');
+  const rows = await client('room_type_daily_prices')
+    .where({ room_type_id: roomTypeId })
+    .whereBetween('price_date', [startDate, endDate])
+    .orderBy('price_date', 'asc')
+    .select('id', 'price_date', 'price');
+
+  return rows.map((row) => ({
+    id: row.id,
+    price_date: toSqlDate(row.price_date),
+    price: Number(row.price) || 0,
+  })).filter((row) => row.price_date);
+};
+
+/**
+ * Upsert daily prices for many dates.
+ * @param {number|string} hotelId
+ * @param {number|string} roomTypeId
+ * @param {Array<{ date: string, price: number }>} entries
+ * @param {import('knex').Knex} [client=db]
+ */
+const upsertDailyPrices = async (hotelId, roomTypeId, entries, client = db) => {
+  if (!Array.isArray(entries) || entries.length === 0) return 0;
+  const now = new Date();
+  const dates = entries.map((entry) => entry.date);
+  await client('room_type_daily_prices')
+    .where({ room_type_id: roomTypeId })
+    .whereIn('price_date', dates)
+    .del();
+
+  const rows = entries.map((entry) => ({
+    hotel_id: hotelId,
+    room_type_id: roomTypeId,
+    price_date: entry.date,
+    price: Number(entry.price) || 0,
+    created_at: now,
+    updated_at: now,
+  }));
+  await client('room_type_daily_prices').insert(rows);
+  return rows.length;
+};
+
+/**
+ * Delete daily price overrides in a date range (inclusive).
+ * @param {number|string} roomTypeId
+ * @param {string} startDate
+ * @param {string} endDate
+ * @param {import('knex').Knex} [client=db]
+ */
+const deleteDailyPricesInRange = async (roomTypeId, startDate, endDate, client = db) => {
+  return client('room_type_daily_prices')
+    .where({ room_type_id: roomTypeId })
+    .whereBetween('price_date', [startDate, endDate])
+    .del();
+};
+
 module.exports = {
   formatRoomType,
   getImagesByRoomTypeId,
@@ -432,4 +502,7 @@ module.exports = {
   createRoomType,
   updateRoomType,
   softDeleteRoomType,
+  findDailyPricesInRange,
+  upsertDailyPrices,
+  deleteDailyPricesInRange,
 };

@@ -6,10 +6,38 @@
 const { verifyAccessToken, clearAuthCookies } = require('../utils/jwt');
 const userModel = require('../models/userModel');
 const hotelModel = require('../models/hotelModel');
+const roleService = require('../services/roleService');
 const { assertHotelActive } = require('../utils/hotelScope');
 const { getRequestMeta } = require('../utils/requestMeta');
 const { AppError } = require('../utils/response');
 const { HTTP_STATUS, ROLE_CODES } = require('../constants');
+
+/**
+ * Load DB-driven role + permission claims onto a user object.
+ * Permissions are always resolved server-side (never trusted from the client).
+ * @param {Object} user
+ * @returns {Promise<Object>}
+ */
+const attachRolePermissions = async (user) => {
+  try {
+    const access = await roleService.resolveUserAccess(user.role, user.hotel_id || null);
+    return {
+      ...user,
+      role_id: access.role?.id || null,
+      role_name: access.role?.name || user.role,
+      permission_version: access.role?.permission_version || 1,
+      permissions: Array.isArray(access.permissions) ? access.permissions : [],
+    };
+  } catch (_) {
+    return {
+      ...user,
+      role_id: null,
+      role_name: user.role,
+      permission_version: 1,
+      permissions: [],
+    };
+  }
+};
 
 /**
  * Extract target hotel ID from standard request locations:
@@ -111,7 +139,9 @@ const authenticateUser = async (req, res, next) => {
     }
 
     // request_meta (caller address and browser) travels with the user so services can write audit logs.
-    req.user = { ...user, request_meta: getRequestMeta(req) };
+    // Permissions are loaded from DB on every request so role updates apply without waiting for JWT expiry.
+    const withPerms = await attachRolePermissions(user);
+    req.user = { ...withPerms, request_meta: getRequestMeta(req) };
     req.hotel_id = user.hotel_id || decoded.hotel_id || null;
 
     // Do not accept hotel_id directly from client parameters or body; enforce token hotel_id
@@ -285,11 +315,85 @@ const allowExpiredPlan = (req, res, next) => {
   next();
 };
 
+/**
+ * Any authenticated hotel-scoped user (or SUPER_ADMIN).
+ * Use this instead of string role allowlists; stack authorizePermission(...) for module access.
+ */
+const requireHotelStaff = () => {
+  return (req, res, next) => {
+    if (!req.user) {
+      return next(new AppError('Authentication required.', HTTP_STATUS.UNAUTHORIZED));
+    }
+
+    if (req.user.role === ROLE_CODES.SUPER_ADMIN) {
+      return next();
+    }
+
+    if (!req.user.hotel_id) {
+      return next(
+        new AppError(
+          'Access denied. Your user account is not associated with any hotel.',
+          HTTP_STATUS.FORBIDDEN
+        )
+      );
+    }
+
+    const targetHotelId = extractTargetHotelId(req);
+    if (targetHotelId !== null && Number(targetHotelId) !== Number(req.user.hotel_id)) {
+      return next(
+        new AppError(
+          'Access denied. You do not have permission to access another hotel.',
+          HTTP_STATUS.FORBIDDEN
+        )
+      );
+    }
+
+    req.hotel_id = req.user.hotel_id;
+    if (req.query) req.query.hotel_id = String(req.user.hotel_id);
+    if (req.body && typeof req.body === 'object') req.body.hotel_id = req.user.hotel_id;
+    return next();
+  };
+};
+
+/**
+ * Permission guard. Requires authenticateUser first.
+ * SUPER_ADMIN always passes. Everyone else must have the permission code on req.user.permissions
+ * (loaded from the database on every request — never trusted from the client).
+ * @param {...string} requiredPermissions - One or more permission codes (OR logic)
+ */
+const authorizePermission = (...requiredPermissions) => {
+  const required = requiredPermissions.map(String).filter(Boolean);
+  return (req, res, next) => {
+    if (!req.user) {
+      return next(new AppError('Authentication required.', HTTP_STATUS.UNAUTHORIZED));
+    }
+
+    if (req.user.role === ROLE_CODES.SUPER_ADMIN) {
+      return next();
+    }
+
+    const granted = Array.isArray(req.user.permissions) ? req.user.permissions : [];
+    const ok = required.length === 0 || required.some((code) => granted.includes(code));
+    if (!ok) {
+      return next(
+        new AppError(
+          `Access denied. Missing permission: ${required.join(' or ')}.`,
+          HTTP_STATUS.FORBIDDEN
+        )
+      );
+    }
+    return next();
+  };
+};
+
 module.exports = {
   authenticateUser,
   attachUserIfPresent,
   allowExpiredPlan,
   requireRole,
+  requireHotelStaff,
+  authorizePermission,
   validateHotelAccess,
   extractTargetHotelId,
+  attachRolePermissions,
 };

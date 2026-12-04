@@ -120,18 +120,30 @@ const getHotelAdminDashboard = async (query = {}, reqUser) => {
   const hotelId = resolveScopedHotelId(reqUser, query);
   const range = resolveDateRange(query.date_range);
 
-  // The graphs are for the hotel admin only, not a super admin looking at one hotel.
-  const isHotelAdmin = reqUser.role === ROLE_CODES.HOTEL_ADMIN;
+  // Full hotel dashboard charts for every hotel-portal role (permission-gated on the client).
+  // Super Admin viewing one hotel also gets the same property dashboard payload.
+  const isHotelAdmin = true;
   const weekDays = getCurrentWeekDays();
+
+  const weekFrom = weekDays[0];
+  const weekTo = new Date(
+    weekDays[6].getFullYear(),
+    weekDays[6].getMonth(),
+    weekDays[6].getDate() + 1
+  );
 
   const [
     hotel,
     todayRevenue,
+    weekRevenue,
     monthRevenue,
     totalOutstandingDue,
     totalPhysicalRooms,
     occupiedRooms,
     activeStaffCount,
+    totalBookings,
+    totalGuests,
+    inHouseGuests,
     todayPulse,
     roomStatusSummary,
     revenueByPaymentMethod,
@@ -139,20 +151,20 @@ const getHotelAdminDashboard = async (query = {}, reqUser) => {
   ] = await Promise.all([
     dashboardModel.findHotelDashboardHeader(hotelId),
     dashboardModel.sumHotelCollectionsInRange(hotelId, range.todayFrom, range.todayTo),
+    dashboardModel.sumHotelCollectionsInRange(hotelId, weekFrom, weekTo),
     dashboardModel.sumHotelCollectionsInRange(hotelId, range.from, range.to),
     dashboardModel.sumHotelOutstandingDue(hotelId),
     dashboardModel.countHotelRooms(hotelId),
     dashboardModel.countHotelOccupiedRooms(hotelId),
     dashboardModel.countHotelActiveStaff(hotelId),
+    dashboardModel.countHotelBookings(hotelId),
+    dashboardModel.countHotelGuests(hotelId),
+    dashboardModel.countHotelInHouseGuests(hotelId),
     dashboardModel.getHotelTodayPulse(hotelId, range.todayFrom, range.todayTo),
     dashboardModel.getHotelRoomStatusSummary(hotelId),
     dashboardModel.getHotelRevenueByPaymentMethod(hotelId, range.from, range.to),
     isHotelAdmin
-      ? dashboardModel.getHotelDailyCollections(
-          hotelId,
-          weekDays[0],
-          new Date(weekDays[6].getFullYear(), weekDays[6].getMonth(), weekDays[6].getDate() + 1)
-        )
+      ? dashboardModel.getHotelDailyCollections(hotelId, weekFrom, weekTo)
       : null,
   ]);
 
@@ -181,12 +193,15 @@ const getHotelAdminDashboard = async (query = {}, reqUser) => {
       },
       kpis: {
         today_revenue: todayRevenue,
+        week_revenue: weekRevenue,
         month_revenue: monthRevenue,
         total_outstanding_due: totalOutstandingDue,
         occupancy_rate_percentage:
           totalPhysicalRooms > 0 ? percent((occupiedRooms / totalPhysicalRooms) * 100) : 0,
         total_physical_rooms: totalPhysicalRooms,
         active_staff_count: activeStaffCount,
+        total_guests: totalGuests,
+        in_house_guests: inHouseGuests,
       },
       today_pulse: todayPulse,
       room_status_summary: roomStatusSummary,
@@ -201,6 +216,11 @@ const getHotelAdminDashboard = async (query = {}, reqUser) => {
         max_rooms_allowed: maxRoomsAllowed,
         rooms_configured: totalPhysicalRooms,
         remaining_room_slots: remainingRoomSlots,
+        total_bookings: totalBookings,
+        total_guests: totalGuests,
+        // Storage is not metered yet — UI shows included / unlimited.
+        storage_used_gb: null,
+        storage_limit_gb: null,
         plan_start_date: hotel.subscription_plan_start_date || null,
         plan_end_date: hotel.subscription_plan_end_date || null,
         days_left: daysLeftUntil(hotel.subscription_plan_end_date),
@@ -336,12 +356,9 @@ const getDashboard = async (query = {}, reqUser) => {
     return getSuperAdminDashboard(query);
   }
 
-  if (reqUser.role === ROLE_CODES.HOTEL_ADMIN) {
+  // Hotel Admin shell is shared by all hotel-portal roles; module access is permission-gated on the client/API.
+  if (reqUser.role === ROLE_CODES.HOTEL_ADMIN || FRONT_DESK_ROLES.includes(reqUser.role)) {
     return getHotelAdminDashboard(query, reqUser);
-  }
-
-  if (FRONT_DESK_ROLES.includes(reqUser.role)) {
-    return getFrontDeskDashboard(query, reqUser);
   }
 
   throw new AppError(
@@ -356,9 +373,7 @@ const getDashboard = async (query = {}, reqUser) => {
  * @param {string} role
  * @returns {string}
  */
-const defaultDashboardDateRange = (role) => (
-  FRONT_DESK_ROLES.includes(role) ? 'today' : 'this_month'
-);
+const defaultDashboardDateRange = (_role) => 'this_month';
 
 /**
  * Same data as GET /dashboard for one connected user.
@@ -371,22 +386,79 @@ const getLiveDashboard = async ({ role, hotelId, dateRange } = {}) => {
   const viewer = { role, hotel_id: Number(hotelId) };
   const query = { date_range: rangeKey, hotel_id: hotelId };
 
-  if (role === ROLE_CODES.SUPER_ADMIN || role === ROLE_CODES.HOTEL_ADMIN) {
+  if (
+    role === ROLE_CODES.SUPER_ADMIN ||
+    role === ROLE_CODES.HOTEL_ADMIN ||
+    FRONT_DESK_ROLES.includes(role)
+  ) {
     const result = await getHotelAdminDashboard(query, viewer);
-    return { date_range: rangeKey, data: result.data };
-  }
-
-  if (FRONT_DESK_ROLES.includes(role)) {
-    const result = await getFrontDeskDashboard(query, viewer);
     return { date_range: rangeKey, data: result.data };
   }
 
   return null;
 };
 
+/**
+ * Revenue trend points for Hotel Revenue charts.
+ * @param {Object} query
+ * @param {Object} reqUser
+ * @returns {Promise<{ message: string, data: Object }>}
+ */
+const getRevenueTrend = async (query = {}, reqUser) => {
+  if (!reqUser) {
+    throw new AppError('Authentication required.', HTTP_STATUS.UNAUTHORIZED);
+  }
+
+  const hotelId = resolveScopedHotelId(reqUser, query);
+  const rangeKey = String(query.range || 'last_7_days').trim().toLowerCase();
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+
+  if (rangeKey === 'last_6_months') {
+    const from = new Date(todayStart.getFullYear(), todayStart.getMonth() - 5, 1);
+    const to = new Date(todayStart.getFullYear(), todayStart.getMonth() + 1, 1);
+    const monthly = await dashboardModel.getHotelMonthlyCollections(hotelId, from, to);
+    const points = Array.from({ length: 6 }, (_, index) => {
+      const monthDate = new Date(from.getFullYear(), from.getMonth() + index, 1);
+      const key = `${monthDate.getFullYear()}-${String(monthDate.getMonth() + 1).padStart(2, '0')}`;
+      return {
+        key,
+        label: monthDate.toLocaleDateString('en-US', { month: 'short' }),
+        revenue: money(monthly[key]),
+      };
+    });
+    return {
+      message: 'Revenue trend retrieved successfully.',
+      data: { range: 'last_6_months', points },
+    };
+  }
+
+  const from = new Date(todayStart);
+  from.setDate(from.getDate() - 6);
+  const to = new Date(todayStart.getFullYear(), todayStart.getMonth(), todayStart.getDate() + 1);
+  const daily = await dashboardModel.getHotelDailyCollections(hotelId, from, to);
+  const points = Array.from({ length: 7 }, (_, index) => {
+    const day = new Date(from);
+    day.setDate(from.getDate() + index);
+    const key = toDateKey(day);
+    return {
+      key,
+      label: day.toLocaleDateString('en-US', { weekday: 'short' }),
+      date: key,
+      revenue: money(daily[key]),
+    };
+  });
+
+  return {
+    message: 'Revenue trend retrieved successfully.',
+    data: { range: 'last_7_days', points },
+  };
+};
+
 module.exports = {
   getDashboard,
   getDashboardSummary,
+  getRevenueTrend,
   getLiveDashboard,
   defaultDashboardDateRange,
 };

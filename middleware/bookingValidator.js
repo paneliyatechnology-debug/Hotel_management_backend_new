@@ -234,13 +234,23 @@ const createBookingValidator = [
     .isFloat({ min: 0, max: 100 })
     .withMessage('gst_rate must be between 0 and 100.'),
 
-  // Optional. When omitted, the service stores CHECKED_IN.
+  // Optional. When omitted, the service stores CHECKED_IN (or CONFIRMED for advance).
   body('booking_status')
     .optional({ nullable: true })
     .trim()
     .toUpperCase()
     .isIn(BOOKING_STATUSES)
     .withMessage(`booking_status must be one of: ${BOOKING_STATUSES.join(', ')}.`),
+
+  body('is_advance_booking')
+    .optional({ nullable: true })
+    .custom((value) => {
+      if (value === undefined || value === null || value === '') return true;
+      const normalized = String(value).trim().toLowerCase();
+      if (['true', 'false', '1', '0', 'yes', 'no'].includes(normalized)) return true;
+      if (typeof value === 'boolean') return true;
+      throw new Error('is_advance_booking must be a boolean.');
+    }),
 
   requireMedia('image'),
   requireMedia('signature'),
@@ -261,6 +271,16 @@ const updateBookingValidator = [
   body('guest_names')
     .optional({ nullable: true })
     .custom((value) => assertGuestNames(value, false)),
+
+  body('is_advance_booking')
+    .optional({ nullable: true })
+    .custom((value) => {
+      if (value === undefined || value === null || value === '') return true;
+      const normalized = String(value).trim().toLowerCase();
+      if (['true', 'false', '1', '0', 'yes', 'no'].includes(normalized)) return true;
+      if (typeof value === 'boolean') return true;
+      throw new Error('is_advance_booking must be a boolean.');
+    }),
 
   body('primary_guest_name')
     .optional()
@@ -406,6 +426,21 @@ const getBookingsQueryValidator = [
 ];
 
 /**
+ * Validation schema for GET /api/v1/bookings/calendar
+ */
+const getBookingCalendarQueryValidator = [
+  query('year')
+    .optional()
+    .isInt({ min: 2000, max: 2100 })
+    .withMessage('year must be an integer between 2000 and 2100.'),
+
+  query('month')
+    .optional()
+    .isInt({ min: 1, max: 12 })
+    .withMessage('month must be an integer between 1 and 12.'),
+];
+
+/**
  * Validation schema for PATCH /api/v1/bookings/:id/status
  */
 const updateBookingStatusValidator = [
@@ -429,5 +464,6 @@ module.exports = {
   checkOutBookingValidator,
   deleteBookingValidator,
   getBookingsQueryValidator,
+  getBookingCalendarQueryValidator,
   updateBookingStatusValidator,
 };

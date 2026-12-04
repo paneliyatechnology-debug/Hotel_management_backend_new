@@ -224,11 +224,39 @@ const sendHotelStatusChangedEmail = async (data) => {
   });
 };
 
+/**
+ * Free-form guest message from the Communication Center.
+ * @param {Object} data
+ * @returns {Promise<Object>}
+ */
+const sendGuestMessageEmail = async (data = {}) => {
+  const guestName = data.guestName || 'Guest';
+  const hotelName = data.hotelName || 'Hotel';
+  const message = String(data.message || '').trim();
+  const subject = data.subject || `${hotelName} — Guest information`;
+  const html = `
+    <div style="font-family:Arial,sans-serif;line-height:1.5;color:#1f2937;">
+      <p>Hello ${guestName},</p>
+      <p style="white-space:pre-wrap;">${message.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</p>
+      <p style="color:#64748b;font-size:12px;">Sent by ${hotelName} via MyOwnPMS</p>
+    </div>
+  `;
+
+  return sendEmail({
+    to: data.email || data.to,
+    toName: guestName,
+    subject,
+    html,
+    text: message,
+  });
+};
+
 module.exports = {
   sendEmail,
   sendPasswordResetLinkEmail,
   sendHotelRegisteredEmail,
   sendStaffUserCreatedEmail,
   sendHotelStatusChangedEmail,
+  sendGuestMessageEmail,
   maskEmail,
 };

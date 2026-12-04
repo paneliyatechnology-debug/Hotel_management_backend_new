@@ -1,12 +1,5 @@
 /**
- * Physical Room Router.
- * Mounts endpoints for Physical Rooms:
- * 1. POST /api/v1/rooms – Create a physical room (HOTEL_ADMIN).
- * 2. GET /api/v1/rooms – List rooms (HOTEL_ADMIN or RECEPTIONIST).
- * 3. GET /api/v1/rooms/:id – Get a single room (HOTEL_ADMIN or RECEPTIONIST).
- * 4. PUT /api/v1/rooms/:id – Update room details (HOTEL_ADMIN).
- * 5. PATCH /api/v1/rooms/:id/status – Update only the room status (HOTEL_ADMIN or RECEPTIONIST).
- * 6. DELETE /api/v1/rooms/:id – Soft-delete a room (HOTEL_ADMIN).
+ * Physical Room Router — permission-gated (rooms.* / housekeeping.update).
  */
 const express = require('express');
 const roomController = require('../controllers/roomController');
@@ -20,85 +13,64 @@ const {
 } = require('../middleware/roomValidator');
 const { validate } = require('../middleware/validation');
 const { uploadRoomImages } = require('../middleware/upload');
-const { authenticateUser, requireRole } = require('../middleware/auth');
-const { ROLE_CODES } = require('../constants');
+const { authenticateUser, requireHotelStaff, authorizePermission } = require('../middleware/auth');
 
 const router = express.Router();
 
-const hotelStaff = requireRole(ROLE_CODES.HOTEL_ADMIN, ROLE_CODES.RECEPTIONIST);
-const hotelAdminOnly = requireRole(ROLE_CODES.HOTEL_ADMIN);
-
 router.use(authenticateUser);
+router.use(requireHotelStaff());
 
-/**
- * POST /api/v1/rooms
- * Create a physical room
- */
 router.post(
   '/',
-  hotelAdminOnly,
+  authorizePermission('rooms.create'),
   uploadRoomImages,
   createRoomValidator,
   validate,
   roomController.createRoom
 );
 
-/**
- * GET /api/v1/rooms
- * List physical rooms with pagination and filters
- */
 router.get(
   '/',
-  hotelStaff,
+  authorizePermission('rooms.view'),
   getRoomsQueryValidator,
   validate,
   roomController.getRooms
 );
 
-/**
- * GET /api/v1/rooms/:id
- * Get a single physical room by ID
- */
+router.get('/prices', authorizePermission('calendar.view', 'rooms.view'), roomController.getRoomPrices);
+
+router.put('/:id/prices', authorizePermission('rooms.update'), roomController.updateRoomPrices);
+
+router.delete('/:id/prices', authorizePermission('rooms.update'), roomController.resetRoomPrices);
+
 router.get(
   '/:id',
-  hotelStaff,
+  authorizePermission('rooms.view'),
   getRoomByIdValidator,
   validate,
   roomController.getRoomById
 );
 
-/**
- * PUT /api/v1/rooms/:id
- * Update physical room details
- */
 router.put(
   '/:id',
-  hotelAdminOnly,
+  authorizePermission('rooms.update'),
   uploadRoomImages,
   updateRoomValidator,
   validate,
   roomController.updateRoom
 );
 
-/**
- * PATCH /api/v1/rooms/:id/status
- * Update only the room status
- */
 router.patch(
   '/:id/status',
-  hotelStaff,
+  authorizePermission('rooms.update', 'housekeeping.update'),
   updateRoomStatusValidator,
   validate,
   roomController.updateRoomStatus
 );
 
-/**
- * DELETE /api/v1/rooms/:id
- * Soft-delete a physical room
- */
 router.delete(
   '/:id',
-  hotelAdminOnly,
+  authorizePermission('rooms.delete'),
   deleteRoomValidator,
   validate,
   roomController.deleteRoom

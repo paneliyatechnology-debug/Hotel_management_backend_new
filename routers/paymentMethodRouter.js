@@ -1,8 +1,5 @@
 /**
- * Hotel payment methods.
- * Hotel staff can read the list and use a method when taking a payment.
- * Only the hotel admin can add, rename, or delete a method, and only one they added.
- * CASH, CARD, UPI, and BANK_TRANSFER are created with the hotel and stay locked.
+ * Hotel payment methods — permission-gated (billing.view / settings.update).
  */
 const express = require('express');
 const paymentMethodController = require('../controllers/paymentMethodController');
@@ -14,44 +11,16 @@ const {
   deletePaymentMethodValidator,
 } = require('../middleware/paymentMethodValidator');
 const { validate } = require('../middleware/validation');
-const { authenticateUser, requireRole } = require('../middleware/auth');
-const { AppError } = require('../utils/response');
-const { HTTP_STATUS, ROLE_CODES } = require('../constants');
+const { authenticateUser, requireHotelStaff, authorizePermission } = require('../middleware/auth');
 
 const router = express.Router();
 
-const hotelReaders = requireRole(
-  ROLE_CODES.HOTEL_ADMIN,
-  ROLE_CODES.RECEPTIONIST,
-  ROLE_CODES.MANAGER,
-  ROLE_CODES.HOUSEKEEPING,
-  ROLE_CODES.ACCOUNTANT
-);
-
-/**
- * requireRole lets a super admin through. Payment method changes are the hotel admin's only.
- * @param {import('express').Request} req
- * @param {import('express').Response} res
- * @param {import('express').NextFunction} next
- */
-const hotelAdminOnly = (req, res, next) => {
-  if (!req.user) {
-    return next(new AppError('Authentication required.', HTTP_STATUS.UNAUTHORIZED));
-  }
-  if (req.user.role !== ROLE_CODES.HOTEL_ADMIN) {
-    return next(new AppError(
-      'Only a hotel admin can manage payment methods.',
-      HTTP_STATUS.FORBIDDEN
-    ));
-  }
-  return next();
-};
-
 router.use(authenticateUser);
+router.use(requireHotelStaff());
 
 router.get(
   '/',
-  hotelReaders,
+  authorizePermission('billing.view', 'bookings.view', 'bookings.create'),
   getPaymentMethodsQueryValidator,
   validate,
   paymentMethodController.getPaymentMethods
@@ -59,7 +28,7 @@ router.get(
 
 router.get(
   '/:id',
-  hotelReaders,
+  authorizePermission('billing.view', 'bookings.view', 'bookings.create'),
   getPaymentMethodByIdValidator,
   validate,
   paymentMethodController.getPaymentMethodById
@@ -67,7 +36,7 @@ router.get(
 
 router.post(
   '/',
-  hotelAdminOnly,
+  authorizePermission('settings.update'),
   createPaymentMethodValidator,
   validate,
   paymentMethodController.createPaymentMethod
@@ -75,7 +44,7 @@ router.post(
 
 router.put(
   '/:id',
-  hotelAdminOnly,
+  authorizePermission('settings.update'),
   updatePaymentMethodValidator,
   validate,
   paymentMethodController.updatePaymentMethod
@@ -83,7 +52,7 @@ router.put(
 
 router.delete(
   '/:id',
-  hotelAdminOnly,
+  authorizePermission('settings.update'),
   deletePaymentMethodValidator,
   validate,
   paymentMethodController.deletePaymentMethod

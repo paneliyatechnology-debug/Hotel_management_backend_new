@@ -383,6 +383,97 @@ const countHotelActiveStaff = async (hotelId, client = db) => {
 };
 
 /**
+ * Non-deleted bookings for a hotel (all statuses).
+ * @param {number} hotelId
+ * @param {import('knex').Knex} [client=db]
+ * @returns {Promise<number>}
+ */
+const countHotelBookings = async (hotelId, client = db) => {
+  const row = await client('bookings')
+    .where({ hotel_id: hotelId })
+    .whereNull('deleted_at')
+    .count('id as total')
+    .first();
+
+  return asCount(row?.total);
+};
+
+/**
+ * Distinct guests linked to a hotel via bookings, falling back to guest rows with hotel_id.
+ * @param {number} hotelId
+ * @param {import('knex').Knex} [client=db]
+ * @returns {Promise<number>}
+ */
+const countHotelGuests = async (hotelId, client = db) => {
+  try {
+    const row = await client('guests')
+      .where({ hotel_id: hotelId })
+      .whereNull('deleted_at')
+      .count('id as total')
+      .first();
+    const direct = asCount(row?.total);
+    if (direct > 0) return direct;
+  } catch (_) {
+    // guests.hotel_id may not exist on older schemas — fall through
+  }
+
+  const row = await client('bookings')
+    .where({ hotel_id: hotelId })
+    .whereNull('deleted_at')
+    .countDistinct('primary_guest_name as total')
+    .first();
+
+  return asCount(row?.total);
+};
+
+/**
+ * Guests currently checked in (in-house).
+ * @param {number} hotelId
+ * @param {import('knex').Knex} [client=db]
+ * @returns {Promise<number>}
+ */
+const countHotelInHouseGuests = async (hotelId, client = db) => {
+  const row = await client('bookings')
+    .where({ hotel_id: hotelId, booking_status: 'CHECKED_IN' })
+    .whereNull('deleted_at')
+    .select(client.raw('COALESCE(SUM(COALESCE(adults, 0) + COALESCE(children, 0)), 0) as total'))
+    .first();
+
+  const fromPeople = asCount(row?.total);
+  if (fromPeople > 0) return fromPeople;
+
+  const fallback = await client('bookings')
+    .where({ hotel_id: hotelId, booking_status: 'CHECKED_IN' })
+    .whereNull('deleted_at')
+    .count('id as total')
+    .first();
+
+  return asCount(fallback?.total);
+};
+
+/**
+ * Monthly collection totals for a hotel between from and to (exclusive end).
+ * @param {number} hotelId
+ * @param {Date} from
+ * @param {Date} to
+ * @param {import('knex').Knex} [client=db]
+ * @returns {Promise<Object>} YYYY-MM → amount
+ */
+const getHotelMonthlyCollections = async (hotelId, from, to, client = db) => {
+  const rows = await client('booking_payments')
+    .where({ hotel_id: hotelId })
+    .whereIn('status', COLLECTED_PAYMENT_STATUSES)
+    .modify((qb) => whereBetweenDates(qb, 'created_at', from, to))
+    .select('created_at', 'amount');
+
+  return rows.reduce((totals, row) => {
+    const key = toDateKey(row.created_at).slice(0, 7);
+    totals[key] = (totals[key] || 0) + (Number(row.amount) || 0);
+    return totals;
+  }, {});
+};
+
+/**
  * Room counts by status for a hotel.
  * @param {number} hotelId
  * @param {import('knex').Knex} [client=db]
@@ -597,9 +688,13 @@ module.exports = {
   countHotelRooms,
   countHotelOccupiedRooms,
   countHotelActiveStaff,
+  countHotelBookings,
+  countHotelGuests,
+  countHotelInHouseGuests,
   getHotelRoomStatusSummary,
   getHotelRevenueByPaymentMethod,
   getHotelDailyCollections,
+  getHotelMonthlyCollections,
   getHotelTodayPulse,
   getHotelShiftCollectionsToday,
   getHotelPeriodSummary,

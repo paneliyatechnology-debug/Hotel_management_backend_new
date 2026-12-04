@@ -82,10 +82,49 @@ const deleteRoomType = async (req, res, next) => {
   }
 };
 
+/**
+ * GET /api/v1/room-types/:id/prices
+ */
+const getRoomTypePrices = async (req, res, next) => {
+  try {
+    const data = await roomTypeService.getRoomTypePrices(req.params.id, req.query, req.user);
+    return success(res, 'Room category prices retrieved successfully.', data, HTTP_STATUS.OK);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * PUT /api/v1/room-types/:id/prices
+ */
+const updateRoomTypePrices = async (req, res, next) => {
+  try {
+    const data = await roomTypeService.updateRoomTypePrices(req.params.id, req.body, req.user);
+    return success(res, 'Room category prices updated successfully.', data);
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * DELETE /api/v1/room-types/:id/prices
+ */
+const resetRoomTypePrices = async (req, res, next) => {
+  try {
+    const data = await roomTypeService.resetRoomTypePrices(req.params.id, req.body, req.user);
+    return success(res, 'Room category prices reset successfully.', data);
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   getAllRoomTypes,
   getRoomTypeById,
   createRoomType,
   updateRoomType,
   deleteRoomType,
+  getRoomTypePrices,
+  updateRoomTypePrices,
+  resetRoomTypePrices,
 };

@@ -68,6 +68,58 @@ const toDateKey = (value) => {
   return `${date.getFullYear()}-${month}-${day}`;
 };
 
+const pad2 = (n) => String(n).padStart(2, '0');
+
+/**
+ * Normalize MySQL DATE / Date / ISO values to YYYY-MM-DD.
+ * Do not use String(date).slice(0, 10) — Date objects become "Wed Dec 0…".
+ * @param {Date|string|number|null|undefined} value
+ * @returns {string}
+ */
+const toSqlDate = (value) => {
+  if (value == null || value === '') return '';
+
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+    const match = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (match && !trimmed.includes('T') && !trimmed.includes(' ')) {
+      return match[1];
+    }
+    const parsed = new Date(trimmed);
+    if (!Number.isNaN(parsed.getTime())) {
+      return formatSqlDate(parsed);
+    }
+    return match ? match[1] : '';
+  }
+
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return formatSqlDate(value);
+  }
+
+  const parsed = new Date(value);
+  if (!Number.isNaN(parsed.getTime())) return formatSqlDate(parsed);
+  return '';
+};
+
+/**
+ * @param {Date} date
+ * @returns {string}
+ */
+const formatSqlDate = (date) => {
+  // Midnight UTC → use UTC calendar day (common mysql2 DATE inflation).
+  if (
+    date.getUTCHours() === 0 &&
+    date.getUTCMinutes() === 0 &&
+    date.getUTCSeconds() === 0 &&
+    date.getUTCMilliseconds() === 0
+  ) {
+    return `${date.getUTCFullYear()}-${pad2(date.getUTCMonth() + 1)}-${pad2(date.getUTCDate())}`;
+  }
+  // Offset midnights (e.g. 18:30Z for IST) → local calendar day.
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+};
+
 /**
  * The seven days of the current calendar week, Monday first, including days still to come.
  * @param {Date} [now=new Date()]
@@ -103,6 +155,7 @@ module.exports = {
   DATE_RANGES,
   resolveDateRange,
   toDateKey,
+  toSqlDate,
   getCurrentWeekDays,
   money,
   percent,

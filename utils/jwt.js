@@ -11,12 +11,32 @@ const getRefreshSecret = () =>
   (process.env.JWT_SECRET || process.env.JWT_ACCESS_SECRET || 'super_hotel_jwt_secret_key_2026_modern_secure') + '_refresh';
 
 /**
- * Generate Access Token (Short-lived) with hotel_id
+ * Generate Access Token (Short-lived) with hotel_id and RBAC claims.
+ * @param {number|string} id
+ * @param {string} role
+ * @param {number|null} [hotel_id]
+ * @param {Object} [claims]
+ * @param {number|null} [claims.role_id]
+ * @param {string} [claims.role_name]
+ * @param {string[]} [claims.permissions]
+ * @param {number} [claims.permission_version]
  */
-const generateAccessToken = (id, role, hotel_id = null) => {
+const generateAccessToken = (id, role, hotel_id = null, claims = {}) => {
   const payload = { id: String(id), role, token_type: 'ACCESS' };
   if (hotel_id !== undefined && hotel_id !== null && hotel_id !== '') {
     payload.hotel_id = Number(hotel_id);
+  }
+  if (claims.role_id !== undefined && claims.role_id !== null) {
+    payload.role_id = Number(claims.role_id);
+  }
+  if (claims.role_name) {
+    payload.role_name = String(claims.role_name);
+  }
+  if (Array.isArray(claims.permissions)) {
+    payload.permissions = claims.permissions;
+  }
+  if (claims.permission_version !== undefined && claims.permission_version !== null) {
+    payload.permission_version = Number(claims.permission_version) || 1;
   }
   return jwt.sign(payload, getAccessSecret(), {
     expiresIn: process.env.JWT_ACCESS_EXPIRES_IN || '1h',

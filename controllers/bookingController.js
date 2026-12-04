@@ -7,7 +7,7 @@ const bookingService = require('../services/bookingService');
 const bookingPdfService = require('../services/bookingPdfService');
 const whatsappService = require('../services/whatsappService');
 const { queueWhatsApp } = require('../queues/whatsappQueue');
-const { success } = require('../utils/response');
+const { success, AppError } = require('../utils/response');
 const { HTTP_STATUS, MESSAGES } = require('../constants');
 
 /**
@@ -42,6 +42,24 @@ const getBookings = async (req, res, next) => {
     return success(
       res,
       MESSAGES.BOOKINGS_RETRIEVED_SUCCESS,
+      data,
+      HTTP_STATUS.OK
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
+/**
+ * GET /api/v1/bookings/calendar
+ * Month grid of room status chips for the Bookings module
+ */
+const getBookingCalendar = async (req, res, next) => {
+  try {
+    const data = await bookingService.getBookingCalendar(req.query, req.user);
+    return success(
+      res,
+      MESSAGES.BOOKING_CALENDAR_RETRIEVED_SUCCESS,
       data,
       HTTP_STATUS.OK
     );
@@ -160,9 +178,57 @@ const deleteBooking = async (req, res, next) => {
   }
 };
 
+/**
+ * POST /api/v1/bookings/:id/payment-reminder
+ * Queue a WhatsApp payment reminder for an unpaid / partially paid booking.
+ */
+const sendPaymentReminder = async (req, res, next) => {
+  try {
+    const booking = await bookingService.getBookingById(req.params.id, req.user, { includeMedia: false });
+    const paymentStatus = String(booking.payment_status || '').toUpperCase();
+    const dueAmount = Number(booking.due_amount || 0);
+
+    if (dueAmount <= 0 || !['PENDING', 'PARTIALLY_PAID'].includes(paymentStatus)) {
+      throw new AppError(
+        'This booking has no outstanding balance to remind about.',
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+
+    const reminder = await whatsappService.buildPaymentReminder(booking.id, req.user);
+    if (!reminder) {
+      throw new AppError(
+        'Could not queue a payment reminder. Check the guest mobile number or WhatsApp configuration.',
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+
+    await queueWhatsApp(reminder);
+
+    return success(
+      res,
+      MESSAGES.BOOKING_PAYMENT_REMINDER_SENT_SUCCESS,
+      {
+        booking_id: Number(booking.id),
+        booking_number: booking.booking_number || String(booking.id),
+        channel: 'whatsapp',
+        queued: true,
+        to: reminder.to,
+        due_amount: dueAmount,
+        payment_status: paymentStatus,
+        message: reminder.message,
+      },
+      HTTP_STATUS.OK
+    );
+  } catch (err) {
+    next(err);
+  }
+};
+
 module.exports = {
   createBooking,
   getBookings,
+  getBookingCalendar,
   getBookingById,
   getBookingPdf,
   getBookingBill,
@@ -170,4 +236,5 @@ module.exports = {
   checkOutBooking,
   updateBookingStatus,
   deleteBooking,
+  sendPaymentReminder,
 };

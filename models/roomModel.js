@@ -2,7 +2,13 @@
  * Physical Room database operations using Knex.
  */
 const db = require('../database/knex');
-const { publishRoomStatus, publishRoomStatusBreakdown, publishRoomCategoryCounts } = require('../sockets/roomSocket');
+const {
+  publishRoomStatus,
+  publishRoomStatusBreakdown,
+  publishRoomCategoryCounts,
+  publishHotelEvent,
+  SOCKET_EVENTS,
+} = require('../sockets/roomSocket');
 const { getAccessibleUrl, deleteFile } = require('../services/uploadService');
 const { parseJson } = require('../utils/json');
 const { findCurrentBookingIdsByRoomIds } = require('./bookingModel');
@@ -476,6 +482,13 @@ const createRoom = async (roomData, imageRecords = [], trx) => {
 
   const room = await db.transaction(execute);
   publishRoomStatus(room);
+  publishHotelEvent(room.hotel_id, SOCKET_EVENTS.ROOM_CREATED, {
+    id: room.id,
+    room_number: room.room_number,
+    floor: room.floor,
+    status: room.status,
+    room_type_id: room.room_type_id,
+  });
   return room;
 };
 
@@ -562,6 +575,22 @@ const updateRoom = async (id, updates, newImageRecords = [], trx) => {
   }
 
   const room = await db.transaction(execute);
+  publishHotelEvent(room.hotel_id, SOCKET_EVENTS.ROOM_UPDATED, {
+    id: room.id,
+    room_number: room.room_number,
+    floor: room.floor,
+    status: room.status,
+    room_type_id: room.room_type_id,
+    is_active: room.is_active,
+  });
+  if (updates.status === 'CLEANING' || updates.cleaning_started_at !== undefined) {
+    publishHotelEvent(room.hotel_id, SOCKET_EVENTS.HOUSEKEEPING_UPDATED, {
+      room_id: room.id,
+      room_number: room.room_number,
+      status: room.status,
+      cleaning_started_at: room.cleaning_started_at,
+    });
+  }
   if (updates.status !== undefined || updates.is_active !== undefined) {
     publishRoomStatus(room);
   } else if (room && room.hotel_id) {
@@ -656,7 +685,15 @@ const softDeleteRoom = async (id, trx) => {
     });
 
   const room = await findRoomById(id, { includeDeleted: true }, client);
-  if (!trx) publishRoomStatus(room);
+  if (!trx) {
+    publishRoomStatus(room);
+    publishHotelEvent(room.hotel_id, SOCKET_EVENTS.ROOM_DELETED, {
+      id: room.id,
+      room_number: room.room_number,
+      floor: room.floor,
+      status: room.status,
+    });
+  }
   return room;
 };
 
